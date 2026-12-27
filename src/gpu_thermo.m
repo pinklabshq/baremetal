@@ -4313,6 +4313,32 @@ struct bm_gpu_thermo {
     uint32_t next_evict[THOP_COUNT];
 };
 
+static pthread_mutex_t g_thermo_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static th_gpu_cache *lazy_cache_build(bm_gpu_thermo *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    th_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_thermo_build_lock);
+    if (c->cache == NULL) {
+        th_gpu_cache *built = get_th_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    th_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_thermo_build_lock);
+    return out;
+}
+
+static th_gpu_cache *lazy_cache_get(const bm_gpu_thermo *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_thermo *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t th_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                     uint64_t c, uint64_t d)
 {
@@ -4553,8 +4579,6 @@ bm_status bm_gpu_thermo_create(void *device, void *queue, bm_thermo_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        th_gpu_cache *cache = get_th_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmThermoScratchPool *pool = [[BmThermoScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -4567,11 +4591,19 @@ bm_status bm_gpu_thermo_create(void *device, void *queue, bm_thermo_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_THERMO_CPU && mode != BM_THERMO_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_thermo_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -4723,6 +4755,7 @@ static bm_status encode_vle_internal(
     bm_thermo_buf summary, const bm_thermo_vle_params *params, uint32_t b_start,
     uint32_t b_end, int want_summary, BmThermoScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_thermo_vle_params_check(params);
     if (st != BM_OK) return st;
@@ -4779,7 +4812,7 @@ static bm_status encode_vle_internal(
     };
     if (check_mtl_overlaps(outs, 7u, ins, 7u)) return BM_ERR_ARG;
 
-    const th_gpu_cache *c = ctx->cache;
+    const th_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = (C <= 16u) ? K_VLE_SOLVE_C16 : K_VLE_SOLVE_C32;
     if (!pso_fits(c, K_ZERO_U32, 256u) || !pso_fits(c, K_VLE_PREP, 128u) ||
         !pso_fits(c, k_solve, TH_TG) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
@@ -4893,6 +4926,7 @@ static bm_status encode_chem_internal(
     const bm_thermo_chem_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmThermoScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_thermo_chem_params_check(params);
     if (st != BM_OK) return st;
@@ -4966,7 +5000,7 @@ static bm_status encode_chem_internal(
     };
     if (check_mtl_overlaps(outs, 7u, ins, 12u)) return BM_ERR_ARG;
 
-    const th_gpu_cache *c = ctx->cache;
+    const th_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 256u) || !pso_fits(c, K_CHEM_PREP_RXNS, 256u) ||
         !pso_fits(c, K_CHEM_SOLVE, TH_TG) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_METAL;
@@ -5092,6 +5126,7 @@ static bm_status encode_reactor_internal(
     uint32_t b_start, uint32_t b_end, int want_summary,
     BmThermoScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_thermo_reactor_params_check(params);
     if (st != BM_OK) return st;
@@ -5159,7 +5194,7 @@ static bm_status encode_reactor_internal(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 12u)) return BM_ERR_ARG;
 
-    const th_gpu_cache *c = ctx->cache;
+    const th_gpu_cache *c = lazy_cache_get(ctx);
     int use16 = (K <= 16u);
     int k_sol = use16 ? K_REACTOR_SG16 : K_REACTOR_SG32;
     uint32_t tg_sz = use16 ? 128u : 32u;
@@ -5284,6 +5319,7 @@ static bm_status encode_transport_internal(
     uint32_t b_start, uint32_t b_end, int want_summary,
     BmThermoScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_thermo_transport_params_check(params);
     if (st != BM_OK) return st;
@@ -5339,7 +5375,7 @@ static bm_status encode_transport_internal(
     };
     if (check_mtl_overlaps(outs, 6u, ins, 8u)) return BM_ERR_ARG;
 
-    const th_gpu_cache *c = ctx->cache;
+    const th_gpu_cache *c = lazy_cache_get(ctx);
     int k_sol = (K <= 16u) ? K_TRANS_SOLVE_K16 : K_TRANS_SOLVE_K32;
     if (!pso_fits(c, K_ZERO_U32, 256u) || !pso_fits(c, K_TRANS_PREP, 128u) ||
         !pso_fits(c, k_sol, TH_TG) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
@@ -5449,6 +5485,7 @@ static bm_status encode_gibbs_internal(
     const bm_thermo_gibbs_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmThermoScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_thermo_gibbs_params_check(params);
     if (st != BM_OK) return st;
@@ -5503,7 +5540,7 @@ static bm_status encode_gibbs_internal(
     };
     if (check_mtl_overlaps(outs, 6u, ins, 6u)) return BM_ERR_ARG;
 
-    const th_gpu_cache *c = ctx->cache;
+    const th_gpu_cache *c = lazy_cache_get(ctx);
     int use_tp_k16 = (!hp && K <= 16u && E <= 6u);
     int use_tp_k32 = (!hp && !use_tp_k16 && K <= 32u && E <= 6u);
     int k_sol = use_tp_k16
@@ -5616,6 +5653,7 @@ static bm_status encode_rad_internal(
     const bm_thermo_rad_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmThermoScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_thermo_rad_params_check(params);
     if (st != BM_OK) return st;
@@ -5668,7 +5706,7 @@ static bm_status encode_rad_internal(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 7u)) return BM_ERR_ARG;
 
-    const th_gpu_cache *c = ctx->cache;
+    const th_gpu_cache *c = lazy_cache_get(ctx);
     const int use_sram = (N <= 64u);
     const int use_sg128 = (!use_sram && N <= 128u);
     const int use_sg256 = (!use_sram && !use_sg128 && N <= 256u);

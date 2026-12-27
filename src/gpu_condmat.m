@@ -4569,6 +4569,32 @@ struct bm_gpu_condmat {
     uint32_t cal_rr[HOP_COUNT];
 };
 
+static pthread_mutex_t g_condmat_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static cm_gpu_cache *lazy_cache_build(bm_gpu_condmat *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    cm_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_condmat_build_lock);
+    if (c->cache == NULL) {
+        cm_gpu_cache *built = get_cm_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    cm_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_condmat_build_lock);
+    return out;
+}
+
+static cm_gpu_cache *lazy_cache_get(const bm_gpu_condmat *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_condmat *)ctx_in, NULL, 0u);
+}
+
 static uint64_t cm_shape_key(uint32_t op, uint64_t a, uint64_t b, uint64_t c,
                              uint64_t d)
 {
@@ -4844,8 +4870,6 @@ bm_status bm_gpu_condmat_create(void *device, void *queue, bm_condmat_mode mode,
         set_msg(message, message_size, "invalid or unavailable Metal command queue");
         return BM_ERR_ARG;
     }
-    cm_gpu_cache *cache = get_cm_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmCondmatScratchPool *pool = [[BmCondmatScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "out of memory allocating scratch pool");
@@ -4858,11 +4882,19 @@ bm_status bm_gpu_condmat_create(void *device, void *queue, bm_condmat_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CONDMAT_CPU && mode != BM_CONDMAT_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_condmat_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -5323,6 +5355,7 @@ static bm_status encode_bands_range(
     bm_condmat_buf summary, const bm_condmat_bands_params *params, uint32_t k0,
     uint32_t k1, int want_stats, int host_init_stat)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t nk = k1 - k0;
     const uint32_t m = params->n_orb;
     CmBandsP bp;
@@ -5340,7 +5373,7 @@ static bm_status encode_bands_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> bk = (__bridge id<MTLBuffer>)kpts_in.buf;
     id<MTLBuffer> br = (__bridge id<MTLBuffer>)rvecs_in.buf;
@@ -5350,9 +5383,9 @@ static bm_status encode_bands_range(
     id<MTLBuffer> bu = evecs_out.buf ? (__bridge id<MTLBuffer>)evecs_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(CmStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, lazy_cache_get(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_BANDS_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BANDS_VAL]];
     [enc setBuffer:bk offset:kpts_in.off atIndex:0u];
     [enc setBuffer:br offset:rvecs_in.off atIndex:1u];
     [enc setBuffer:bh offset:h_r_in.off atIndex:2u];
@@ -5373,7 +5406,7 @@ static bm_status encode_bands_range(
     } else {
         kp = KP_BANDS_SG32; items_per_tg = 1u; t_per_tg = 32u;
     }
-    [enc setComputePipelineState:ctx->cache->pso[kp]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[kp]];
     [enc setBuffer:bk offset:kpts_in.off atIndex:0u];
     [enc setBuffer:br offset:rvecs_in.off atIndex:1u];
     [enc setBuffer:bh offset:h_r_in.off atIndex:2u];
@@ -5386,7 +5419,7 @@ static bm_status encode_bands_range(
         threadsPerThreadgroup:MTLSizeMake(t_per_tg, 1u, 1u)];
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, be,
+        encode_reduce_stats(enc, lazy_cache_get(ctx), be,
                             evals_out.off + (size_t)k0 * m * sizeof(float),
                             nk * m, stat_b);
     }
@@ -5397,7 +5430,7 @@ static bm_status encode_bands_range(
         sp.div_tot = nk * m;
         sp.div_aux = nk * m;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), stat_b, summary, &sp);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5411,6 +5444,7 @@ static bm_status encode_chern_range(
     const bm_condmat_chern_params *params, uint32_t s0, uint32_t s1,
     int want_stats, int host_init_stat)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t ns = s1 - s0;
     const uint32_t grid = params->nx * params->ny;
     const size_t tot_pts = (size_t)ns * grid;
@@ -5440,7 +5474,7 @@ static bm_status encode_chern_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> br = (__bridge id<MTLBuffer>)rvecs_in.buf;
     id<MTLBuffer> bh = (__bridge id<MTLBuffer>)h_r_in.buf;
@@ -5450,9 +5484,9 @@ static bm_status encode_chern_range(
     id<MTLBuffer> bw = wilson_out.buf ? (__bridge id<MTLBuffer>)wilson_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(CmStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, lazy_cache_get(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_CHERN_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CHERN_VAL]];
     [enc setBuffer:br offset:rvecs_in.off atIndex:0u];
     [enc setBuffer:bh offset:h_r_in.off atIndex:1u];
     [enc setBuffer:bg offset:gauge_in.buf ? gauge_in.off : 0u atIndex:2u];
@@ -5462,7 +5496,7 @@ static bm_status encode_chern_range(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (params->n_orb == 2u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_CHERN_DIAG_M2]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CHERN_DIAG_M2]];
         [enc setBuffer:br offset:rvecs_in.off atIndex:0u];
         [enc setBuffer:bh offset:h_r_in.off atIndex:1u];
         [enc setBuffer:bg offset:gauge_in.buf ? gauge_in.off : 0u atIndex:2u];
@@ -5472,7 +5506,7 @@ static bm_status encode_chern_range(
         [enc dispatchThreadgroups:MTLSizeMake(div_up((uint32_t)tot_pts, 256u), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     } else if (params->n_orb <= 8u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_CHERN_DIAG_SG8]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CHERN_DIAG_SG8]];
         [enc setBuffer:br offset:rvecs_in.off atIndex:0u];
         [enc setBuffer:bh offset:h_r_in.off atIndex:1u];
         [enc setBuffer:bg offset:gauge_in.buf ? gauge_in.off : 0u atIndex:2u];
@@ -5482,7 +5516,7 @@ static bm_status encode_chern_range(
         [enc dispatchThreadgroups:MTLSizeMake(div_up((uint32_t)tot_pts, 8u), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     } else {
-        [enc setComputePipelineState:ctx->cache->pso[KP_CHERN_DIAG_SG16]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CHERN_DIAG_SG16]];
         [enc setBuffer:br offset:rvecs_in.off atIndex:0u];
         [enc setBuffer:bh offset:h_r_in.off atIndex:1u];
         [enc setBuffer:bg offset:gauge_in.buf ? gauge_in.off : 0u atIndex:2u];
@@ -5493,7 +5527,7 @@ static bm_status encode_chern_range(
             threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     }
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_CHERN_LINKS]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CHERN_LINKS]];
     [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
     [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:1u];
     [enc setBuffer:stat_b offset:0u atIndex:2u];
@@ -5501,7 +5535,7 @@ static bm_status encode_chern_range(
     [enc dispatchThreadgroups:MTLSizeMake(div_up((uint32_t)tot_pts, 256u), 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_CHERN_PLAQ]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CHERN_PLAQ]];
     [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:0u];
     [enc setBuffer:bc offset:chern_out.off atIndex:1u];
     [enc setBuffer:bb offset:berry_out.buf ? berry_out.off : 0u atIndex:2u];
@@ -5512,7 +5546,7 @@ static bm_status encode_chern_range(
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, bc,
+        encode_reduce_stats(enc, lazy_cache_get(ctx), bc,
                             chern_out.off + (size_t)s0 * sizeof(float), ns,
                             stat_b);
     }
@@ -5523,7 +5557,7 @@ static bm_status encode_chern_range(
         sp.div_tot = 1u;
         sp.div_aux = ns;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), stat_b, summary, &sp);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5537,6 +5571,7 @@ static bm_status encode_kpm_core(
     bm_condmat_buf dos_out, bm_condmat_buf cond_out, bm_condmat_buf summary,
     const bm_condmat_kpm_params *params, int want_stats, int host_init_stat)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t n = params->n_sites, m = params->n_moments;
     const uint32_t r = params->n_rand_vecs;
     const int do_dos = (dos_out.buf != NULL);
@@ -5612,7 +5647,7 @@ static bm_status encode_kpm_core(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> brp = (__bridge id<MTLBuffer>)row_ptr_in.buf;
     id<MTLBuffer> bci = params->nnz > 0u ? (__bridge id<MTLBuffer>)col_idx_in.buf : dummy;
@@ -5626,9 +5661,9 @@ static bm_status encode_kpm_core(
     id<MTLBuffer> kap_b = do_cond ? sc->_pv[PV_F] : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(CmStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, lazy_cache_get(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_KPM_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KPM_VAL]];
     [enc setBuffer:brp offset:row_ptr_in.off atIndex:0u];
     [enc setBuffer:bci offset:params->nnz > 0u ? col_idx_in.off : 0u atIndex:1u];
     [enc setBuffer:bva offset:params->nnz > 0u ? vals_in.off : 0u atIndex:2u];
@@ -5640,7 +5675,7 @@ static bm_status encode_kpm_core(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     kp.phi_coeff = do_cond ? (float)c_fermi[0] : 0.0f;
-    [enc setComputePipelineState:ctx->cache->pso[KP_KPM_INIT]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KPM_INIT]];
     [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
     [enc setBuffer:phi_b offset:0u atIndex:1u];
     [enc setBuffer:stat_b offset:0u atIndex:2u];
@@ -5649,7 +5684,7 @@ static bm_status encode_kpm_core(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (do_cond) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_KPM_SPMM_V]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KPM_SPMM_V]];
         [enc setBuffer:brp offset:row_ptr_in.off atIndex:0u];
         [enc setBuffer:bci offset:params->nnz > 0u ? col_idx_in.off : 0u atIndex:1u];
         [enc setBuffer:bvv offset:params->nnz > 0u ? v_vals_in.off : 0u atIndex:2u];
@@ -5662,7 +5697,7 @@ static bm_status encode_kpm_core(
     }
 
     cm_kp_id step_kp = use_f4 ? KP_KPM_STEP4 : KP_KPM_STEP;
-    [enc setComputePipelineState:ctx->cache->pso[step_kp]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[step_kp]];
     [enc setBuffer:brp offset:row_ptr_in.off atIndex:0u];
     [enc setBuffer:bci offset:params->nnz > 0u ? col_idx_in.off : 0u atIndex:1u];
     [enc setBuffer:bva offset:params->nnz > 0u ? vals_in.off : 0u atIndex:2u];
@@ -5702,7 +5737,7 @@ static bm_status encode_kpm_core(
 
     if (do_cond) {
         // alpha_r = V * phi_r -> PV_A
-        [enc setComputePipelineState:ctx->cache->pso[KP_KPM_SPMM_V]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KPM_SPMM_V]];
         [enc setBuffer:brp offset:row_ptr_in.off atIndex:0u];
         [enc setBuffer:bci offset:params->nnz > 0u ? col_idx_in.off : 0u atIndex:1u];
         [enc setBuffer:bvv offset:params->nnz > 0u ? v_vals_in.off : 0u atIndex:2u];
@@ -5714,7 +5749,7 @@ static bm_status encode_kpm_core(
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
         // Pass B: s0 = PV_D (z_r), s1 = H~ s0 -> PV_C, aux_v = PV_A (alpha_r)
-        [enc setComputePipelineState:ctx->cache->pso[step_kp]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[step_kp]];
         [enc setBuffer:brp offset:row_ptr_in.off atIndex:0u];
         [enc setBuffer:bci offset:params->nnz > 0u ? col_idx_in.off : 0u atIndex:1u];
         [enc setBuffer:bva offset:params->nnz > 0u ? vals_in.off : 0u atIndex:2u];
@@ -5749,7 +5784,7 @@ static bm_status encode_kpm_core(
     }
 
     // Finalize moments (+ kappa if Kubo)
-    [enc setComputePipelineState:ctx->cache->pso[KP_KPM_MOM_FIN]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KPM_MOM_FIN]];
     [enc setBuffer:sc->_pv[PV_E] offset:0u atIndex:0u];
     [enc setBuffer:bmo offset:moments_out.off atIndex:1u];
     [enc setBuffer:kap_b offset:0u atIndex:2u];
@@ -5759,7 +5794,7 @@ static bm_status encode_kpm_core(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (do_dos || do_cond) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_KPM_RECON]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KPM_RECON]];
         [enc setBuffer:bmo offset:moments_out.off atIndex:0u];
         [enc setBuffer:kap_b offset:0u atIndex:1u];
         [enc setBuffer:sc->_sh[SH_KPM_G] offset:0u atIndex:2u];
@@ -5773,7 +5808,7 @@ static bm_status encode_kpm_core(
     }
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, bmo, moments_out.off, m, stat_b);
+        encode_reduce_stats(enc, lazy_cache_get(ctx), bmo, moments_out.off, m, stat_b);
     }
     if (summary.buf != NULL) {
         CmSumP sp;
@@ -5783,7 +5818,7 @@ static bm_status encode_kpm_core(
         sp.div_aux = m;
         sp.c0 = params->nnz;
         sp.c1 = r;
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), stat_b, summary, &sp);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5798,6 +5833,7 @@ static bm_status encode_negf_range(
     bm_condmat_buf summary, const bm_condmat_negf_params *params, uint32_t e0,
     uint32_t e1, int leads_identical, int want_stats, int host_init_stat)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t ne = e1 - e0;
     const uint32_t w = params->n_ch, nl = params->n_layers;
     const size_t ww = (size_t)w * w;
@@ -5830,7 +5866,7 @@ static bm_status encode_negf_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> be = (__bridge id<MTLBuffer>)energies_in.buf;
     id<MTLBuffer> bhl = (__bridge id<MTLBuffer>)h0_l_in.buf;
@@ -5845,9 +5881,9 @@ static bm_status encode_negf_range(
     id<MTLBuffer> brf = refl_out.buf ? (__bridge id<MTLBuffer>)refl_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(CmStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, lazy_cache_get(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_NEGF_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_NEGF_VAL]];
     [enc setBuffer:be offset:energies_in.off atIndex:0u];
     [enc setBuffer:bhl offset:h0_l_in.off atIndex:1u];
     [enc setBuffer:bvl offset:v_l_in.off atIndex:2u];
@@ -5867,7 +5903,7 @@ static bm_status encode_negf_range(
     uint32_t sr_per_tg = (w <= 8u) ? 4u : 2u;
     uint32_t fb_per_tg = (w <= 8u) ? 4u : 1u;
 
-    [enc setComputePipelineState:ctx->cache->pso[kp_sr]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[kp_sr]];
     [enc setBuffer:be offset:energies_in.off atIndex:0u];
     [enc setBuffer:bhl offset:h0_l_in.off atIndex:1u];
     [enc setBuffer:bvl offset:v_l_in.off atIndex:2u];
@@ -5880,7 +5916,7 @@ static bm_status encode_negf_range(
     [enc dispatchThreadgroups:MTLSizeMake(div_up(ne, sr_per_tg), 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[kp_fb]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[kp_fb]];
     [enc setBuffer:be offset:energies_in.off atIndex:0u];
     [enc setBuffer:bhl offset:h0_l_in.off atIndex:1u];
     [enc setBuffer:bvl offset:v_l_in.off atIndex:2u];
@@ -5893,7 +5929,7 @@ static bm_status encode_negf_range(
     [enc dispatchThreadgroups:MTLSizeMake(div_up(ne, fb_per_tg), 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[kp_rgf]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[kp_rgf]];
     [enc setBuffer:be offset:energies_in.off atIndex:0u];
     [enc setBuffer:bhd offset:h_dev_in.off atIndex:1u];
     [enc setBuffer:bvd offset:nl > 1u ? v_dev_in.off : 0u atIndex:2u];
@@ -5909,7 +5945,7 @@ static bm_status encode_negf_range(
         threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, btr,
+        encode_reduce_stats(enc, lazy_cache_get(ctx), btr,
                             trans_out.off + (size_t)e0 * sizeof(float), ne,
                             stat_b);
     }
@@ -5921,7 +5957,7 @@ static bm_status encode_negf_range(
         sp.div_aux = ne * nl;
         sp.c0 = w;
         sp.c1 = nl;
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), stat_b, summary, &sp);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5936,6 +5972,7 @@ static bm_status encode_phonon_range(
     bm_condmat_buf summary, const bm_condmat_phonon_params *params, uint32_t q0,
     uint32_t q1, int want_stats, int host_init_stat)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t nq = q1 - q0;
     const uint32_t nm = params->n_atoms * params->dof;
     const size_t ism_bytes = (size_t)nm * sizeof(float);
@@ -5967,7 +6004,7 @@ static bm_status encode_phonon_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> bq = (__bridge id<MTLBuffer>)qpts_in.buf;
     id<MTLBuffer> br = (__bridge id<MTLBuffer>)rvecs_in.buf;
@@ -5978,9 +6015,9 @@ static bm_status encode_phonon_range(
     id<MTLBuffer> bpl = pol_out.buf ? (__bridge id<MTLBuffer>)pol_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(CmStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, lazy_cache_get(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_PHONON_PREP]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_PHONON_PREP]];
     [enc setBuffer:bq offset:qpts_in.off atIndex:0u];
     [enc setBuffer:br offset:rvecs_in.off atIndex:1u];
     [enc setBuffer:bfc offset:fc_in.off atIndex:2u];
@@ -6007,7 +6044,7 @@ static bm_status encode_phonon_range(
         items_per_tg = no_pol ? 2u : 1u;
         t_per_tg = no_pol ? 64u : 32u;
     }
-    [enc setComputePipelineState:ctx->cache->pso[kp]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[kp]];
     [enc setBuffer:bq offset:qpts_in.off atIndex:0u];
     [enc setBuffer:br offset:rvecs_in.off atIndex:1u];
     [enc setBuffer:bfc offset:fc_in.off atIndex:2u];
@@ -6025,7 +6062,7 @@ static bm_status encode_phonon_range(
                                    ? thermo_override_buf
                                    : (__bridge id<MTLBuffer>)thermo_out.buf;
         size_t th_off = thermo_override_buf != nil ? 0u : thermo_out.off;
-        [enc setComputePipelineState:ctx->cache->pso[KP_PHONON_THERMO]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_PHONON_THERMO]];
         [enc setBuffer:bom offset:omega_out.off atIndex:0u];
         [enc setBuffer:bt offset:temps_in.off atIndex:1u];
         [enc setBuffer:th_dst offset:th_off atIndex:2u];
@@ -6036,7 +6073,7 @@ static bm_status encode_phonon_range(
     }
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, bom,
+        encode_reduce_stats(enc, lazy_cache_get(ctx), bom,
                             omega_out.off + (size_t)q0 * nm * sizeof(float),
                             nq * nm, stat_b);
     }
@@ -6047,7 +6084,7 @@ static bm_status encode_phonon_range(
         sp.div_tot = nq * nm;
         sp.div_aux = 1u;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), stat_b, summary, &sp);
     }
     [enc endEncoding];
     return BM_OK;
@@ -6062,6 +6099,7 @@ static bm_status encode_bdg_range(
     const bm_condmat_bdg_params *params, uint32_t s0, uint32_t s1,
     int want_stats, int host_init_stat)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t nb = s1 - s0;
     const uint32_t ns = params->n_sites;
     if (![sc ensurePrivSlot:PV_A device:ctx->dev bytes:(size_t)ns * ns * sizeof(float)] ||
@@ -6091,7 +6129,7 @@ static bm_status encode_bdg_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> bh0 = (__bridge id<MTLBuffer>)h0_in.buf;
     id<MTLBuffer> bsw = (__bridge id<MTLBuffer>)sweeps_in.buf;
@@ -6103,9 +6141,9 @@ static bm_status encode_bdg_range(
     id<MTLBuffer> bme = metrics_out.buf ? (__bridge id<MTLBuffer>)metrics_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(CmStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, lazy_cache_get(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_BDG_PREP]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BDG_PREP]];
     [enc setBuffer:bh0 offset:h0_in.off atIndex:0u];
     [enc setBuffer:bsw offset:sweeps_in.off atIndex:1u];
     [enc setBuffer:bus offset:u_site_in.buf ? u_site_in.off : 0u atIndex:2u];
@@ -6118,7 +6156,7 @@ static bm_status encode_bdg_range(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (ns <= 16u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_BDG_SG32]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BDG_SG32]];
         [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
         [enc setBuffer:bsw offset:sweeps_in.off atIndex:1u];
         [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:2u];
@@ -6132,7 +6170,7 @@ static bm_status encode_bdg_range(
         [enc dispatchThreadgroups:MTLSizeMake(div_up(nb, 4u), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
     } else {
-        [enc setComputePipelineState:ctx->cache->pso[KP_BDG_TG64]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BDG_TG64]];
         [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
         [enc setBuffer:bsw offset:sweeps_in.off atIndex:1u];
         [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:2u];
@@ -6148,7 +6186,7 @@ static bm_status encode_bdg_range(
     }
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, bdo,
+        encode_reduce_stats(enc, lazy_cache_get(ctx), bdo,
                             delta_out.off + (size_t)s0 * ns * sizeof(float),
                             nb * ns, stat_b);
     }
@@ -6159,7 +6197,7 @@ static bm_status encode_bdg_range(
         sp.div_tot = nb;
         sp.div_aux = nb;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), stat_b, summary, &sp);
     }
     [enc endEncoding];
     return BM_OK;

@@ -2509,6 +2509,32 @@ struct bm_gpu_terrain {
     uint32_t next_evict[HOP_COUNT];
 };
 
+static pthread_mutex_t g_terrain_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ter_gpu_cache *lazy_cache_build(bm_gpu_terrain *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ter_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_terrain_build_lock);
+    if (c->cache == NULL) {
+        ter_gpu_cache *built = get_ter_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ter_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_terrain_build_lock);
+    return out;
+}
+
+static ter_gpu_cache *lazy_cache_get(const bm_gpu_terrain *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_terrain *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t ter_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                      uint64_t c, uint64_t d)
 {
@@ -2694,8 +2720,6 @@ bm_status bm_gpu_terrain_create(void *device, void *queue,
                 return BM_ERR_METAL;
             }
         }
-        ter_gpu_cache *cache = get_ter_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmTerrainScratchPool *pool = [[BmTerrainScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -2709,11 +2733,19 @@ bm_status bm_gpu_terrain_create(void *device, void *queue,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TERRAIN_CPU && mode != BM_TERRAIN_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_terrain_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -2807,6 +2839,7 @@ static bm_status encode_geod_internal(
     const bm_terrain_geodesic_params *params, uint32_t r0, uint32_t r1,
     int want_summary, BmTerrainScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_terrain_geodesic_params_check(params);
     if (st != BM_OK) return st;
@@ -2846,7 +2879,7 @@ static bm_status encode_geod_internal(
     };
     if (check_mtl_overlaps(outs, 4u, ins, 2u)) return BM_ERR_ARG;
 
-    const ter_gpu_cache *c = ctx->cache;
+    const ter_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TER_TG) || !pso_fits(c, K_GEOD_PREP, TER_TG) ||
         !pso_fits(c, K_GEOD_TILE, 256u) ||
         !pso_fits(c, K_GEOD_SUMMARY, TER_TG)) {
@@ -2968,6 +3001,7 @@ static bm_status encode_morph_internal(
     const bm_terrain_morph_params *params, uint32_t y0, uint32_t y1,
     int want_summary, BmTerrainScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_terrain_morph_params_check(params);
     if (st != BM_OK) return st;
@@ -3009,7 +3043,7 @@ static bm_status encode_morph_internal(
     ter_mtl_range ins[1] = {{dm_b, dem.off, nb}};
     if (check_mtl_overlaps(outs, 8u, ins, 1u)) return BM_ERR_ARG;
 
-    const ter_gpu_cache *c = ctx->cache;
+    const ter_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TER_TG) ||
         !pso_fits(c, K_DEM_VALIDATE, TER_TG) ||
         !pso_fits(c, K_MORPH_TILED, 256u) ||
@@ -3139,6 +3173,7 @@ static bm_status encode_fill_internal(
     int want_summary, uint32_t pass_budget,
     BmTerrainScratch *reuse_sc, BmTerrainScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_terrain_fill_params_check(params);
     if (st != BM_OK) return st;
@@ -3164,7 +3199,7 @@ static bm_status encode_fill_internal(
     ter_mtl_range ins[1] = {{dm_b, dem.off, nb}};
     if (check_mtl_overlaps(outs, 2u, ins, 1u)) return BM_ERR_ARG;
 
-    const ter_gpu_cache *c = ctx->cache;
+    const ter_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TER_TG) ||
         !pso_fits(c, K_FILL_VAL_INIT, 256u) ||
         !pso_fits_sg32(c, K_FILL_SWEEP_COLS, 64u) ||
@@ -3328,6 +3363,7 @@ static bm_status encode_flow_internal(
     uint32_t pass_budget, BmTerrainScratch *reuse_sc,
     BmTerrainScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_terrain_flow_params_check(params);
     if (st != BM_OK) return st;
@@ -3364,7 +3400,7 @@ static bm_status encode_flow_internal(
     ter_mtl_range ins[1] = {{dm_b, dem.off, nb}};
     if (check_mtl_overlaps(outs, 5u, ins, 1u)) return BM_ERR_ARG;
 
-    const ter_gpu_cache *c = ctx->cache;
+    const ter_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TER_TG) ||
         !pso_fits(c, K_FLOW_VAL_DIR, 256u) ||
         !pso_fits(c, K_FLOW_INDEG, 256u) ||
@@ -3571,6 +3607,7 @@ static bm_status encode_view_internal(
     const bm_terrain_viewshed_params *params, uint32_t y0, uint32_t y1,
     uint32_t k0, uint32_t k1, int want_summary, BmTerrainScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_terrain_viewshed_params_check(params);
     if (st != BM_OK) return st;
@@ -3609,7 +3646,7 @@ static bm_status encode_view_internal(
     };
     if (check_mtl_overlaps(outs, 3u, ins, 2u)) return BM_ERR_ARG;
 
-    const ter_gpu_cache *c = ctx->cache;
+    const ter_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TER_TG) ||
         !pso_fits(c, K_DEM_VALIDATE, TER_TG) ||
         !pso_fits(c, K_VIEW_VAL_OBS, TER_TG) ||
@@ -3777,6 +3814,7 @@ static bm_status encode_pip_internal(
     bm_terrain_buf summary, const bm_terrain_pip_params *params, uint32_t p0,
     uint32_t p1, int want_summary, BmTerrainScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_terrain_pip_params_check(params);
     if (st != BM_OK) return st;
@@ -3825,7 +3863,7 @@ static bm_status encode_pip_internal(
     };
     if (check_mtl_overlaps(outs, 4u, ins, 4u)) return BM_ERR_ARG;
 
-    const ter_gpu_cache *c = ctx->cache;
+    const ter_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TER_TG) ||
         !pso_fits(c, K_PIP_VAL_VERTS, TER_TG) ||
         !pso_fits(c, K_PIP_BUILD_BVH, TER_TG) ||

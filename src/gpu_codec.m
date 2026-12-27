@@ -2157,6 +2157,32 @@ struct bm_gpu_codec {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_codec_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static codec_gpu_cache *lazy_cache_build(bm_gpu_codec *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    codec_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_codec_build_lock);
+    if (c->cache == NULL) {
+        codec_gpu_cache *built = get_codec_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    codec_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_codec_build_lock);
+    return out;
+}
+
+static codec_gpu_cache *lazy_cache_get(const bm_gpu_codec *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_codec *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_codec *ctx, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + CODEC_GPU_SPIN_TIMEOUT_NS;
@@ -2405,10 +2431,6 @@ bm_status bm_gpu_codec_create(void *device, void *queue, bm_codec_mode mode,
         }
     }
 
-    codec_gpu_cache *cache = get_codec_gpu_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
 
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     BmCodecScratch *sync_sc = [[BmCodecScratch alloc] init];
@@ -2428,12 +2450,20 @@ bm_status bm_gpu_codec_create(void *device, void *queue, bm_codec_mode mode,
     ctx->queue = q;
     ctx->event = ev;
     ctx->signal = 0ull;
-    ctx->cache = cache;
     ctx->sync_scratch = sync_sc;
     ctx->encode_pool = pool;
     ctx->user_split_frac = 0.0f;
     pthread_mutex_init(&ctx->lock, NULL);
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CODEC_CPU && mode != BM_CODEC_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_codec_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -2488,7 +2518,8 @@ static bm_status encode_crc32c_on_cb(bm_gpu_codec *ctx, id<MTLCommandBuffer> cb,
                                      id<MTLBuffer> crc_out_buf,
                                      size_t crc_out_off)
 {
-    codec_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     uint32_t part_tg = largest_pow2_le(clamp_tg(c->crc32c_part, 256u));
     uint32_t comb_tg = largest_pow2_le(clamp_tg(c->crc32c_combine, 256u));
     if (part_tg < 1u || comb_tg < 1u) {
@@ -2558,7 +2589,8 @@ static bm_status encode_blake3_groups_on_cb(
     id<MTLBuffer> super_cv_buf, size_t super_cv_off,
     id<MTLBuffer> digest_out_buf, size_t digest_out_off)
 {
-    codec_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     // Fixed 64-thread reduction kernels MUST NOT shrink below 64.
     if (c->blake3_leaf64.maxTotalThreadsPerThreadgroup < 64u ||
         c->blake3_reduce64.maxTotalThreadsPerThreadgroup < 64u) {
@@ -2652,10 +2684,11 @@ static bm_status encode_lz4_compress_slice_on_cb(
     id<MTLBuffer> comp_bytes_buf, size_t comp_bytes_off, uint32_t start_chunk,
     uint32_t end_chunk)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (start_chunk >= end_chunk) {
         return BM_OK;
     }
-    codec_gpu_cache *c = ctx->cache;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     const int use_256k = (desc->chunk_size > 65536u);
     id<MTLComputePipelineState> pso =
         use_256k ? c->lz4_comp_256k : c->lz4_comp_64k;
@@ -2705,7 +2738,8 @@ static bm_status encode_lz4_decompress_slice_on_cb(
     size_t dst_off, id<MTLBuffer> err_buf, size_t err_off, uint32_t start_chunk,
     uint32_t end_chunk)
 {
-    codec_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     const uint32_t lim = (uint32_t)c->lz4_decomp.maxTotalThreadsPerThreadgroup;
     if (lim < 32u) {
         return BM_ERR_UNSUPPORTED;
@@ -2762,10 +2796,11 @@ static bm_status encode_bitpack_slice_on_cb(
     size_t in_off, id<MTLBuffer> out_buf, size_t out_off, uint64_t n_elems,
     uint32_t bit_width, uint64_t start_blk, uint64_t end_blk, int is_decode)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (start_blk >= end_blk) {
         return BM_OK;
     }
-    codec_gpu_cache *c = ctx->cache;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     id<MTLComputePipelineState> pso = is_decode ? c->bp_dec : c->bp_enc;
     // Fixed 4-simdgroup (128-thread) stride in shader: refuse shrinking.
     if (pso.maxTotalThreadsPerThreadgroup < 128u) {
@@ -2798,7 +2833,8 @@ static bm_status encode_dfor_encode_on_cb(
     size_t payload_off, id<MTLBuffer> payload_bytes_buf,
     size_t payload_bytes_off)
 {
-    codec_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     if (c->dfor_meta.maxTotalThreadsPerThreadgroup < 128u ||
         c->dfor_scan_chunks.maxTotalThreadsPerThreadgroup < 256u ||
         c->dfor_pack.maxTotalThreadsPerThreadgroup < 128u) {
@@ -2905,7 +2941,8 @@ static bm_status encode_dfor_decode_slice_on_cb(
     id<MTLBuffer> dst_buf, size_t dst_off, id<MTLBuffer> err_buf,
     size_t err_off, uint64_t start_blk, uint64_t end_blk)
 {
-    codec_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     if (c->dfor_dec.maxTotalThreadsPerThreadgroup < 128u) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -2960,10 +2997,11 @@ static bm_status encode_bss_slice_on_cb(
     bm_codec_bss_dtype dtype, uint64_t start_elem, uint64_t end_elem,
     int is_decode)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (start_elem >= end_elem) {
         return BM_OK;
     }
-    codec_gpu_cache *c = ctx->cache;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     const int fast_aligned =
         ((n_elems & 3ull) == 0ull) && ((start_elem & 3ull) == 0ull) &&
         ((end_elem & 3ull) == 0ull) && ((src_off & 15u) == 0u) &&
@@ -3152,6 +3190,7 @@ bm_status bm_gpu_codec_lz4_decompress_encode(
     size_t comp_bytes_off, void *dst_buf_raw, size_t dst_off,
     void *err_out_buf_raw, size_t err_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_raw == NULL) {
         return BM_ERR_ARG;
     }
@@ -3174,7 +3213,7 @@ bm_status bm_gpu_codec_lz4_decompress_encode(
             if (enc == nil) {
                 return BM_ERR_METAL;
             }
-            [enc setComputePipelineState:ctx->cache->zero_u32];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->zero_u32];
             [enc setBuffer:err_buf offset:err_out_off atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
@@ -3362,6 +3401,7 @@ bm_status bm_gpu_codec_delta_for_decode_encode(
     uint64_t n_elems, void *dst_buf_raw, size_t dst_off, void *err_out_buf_raw,
     size_t err_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_raw == NULL) {
         return BM_ERR_ARG;
     }
@@ -3380,7 +3420,7 @@ bm_status bm_gpu_codec_delta_for_decode_encode(
             if (enc == nil) {
                 return BM_ERR_METAL;
             }
-            [enc setComputePipelineState:ctx->cache->zero_u32];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->zero_u32];
             [enc setBuffer:err_buf offset:err_out_off atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
@@ -3944,7 +3984,7 @@ bm_status bm_gpu_codec_lz4_compress(bm_gpu_codec *ctx,
             ctx, cb, desc, src_buf, 0u, comp_buf, 0u, off_buf, 0u, len_buf, 0u,
             0u, desc->n_chunks);
         if (st == BM_OK && (total_comp_bytes_out != NULL || info != NULL)) {
-            codec_gpu_cache *c = ctx->cache;
+            codec_gpu_cache *c = lazy_cache_get(ctx);
             const uint32_t sum_tg =
                 largest_pow2_le(clamp_tg(c->sum_u32_to_u64, 256u));
             const uint32_t nc = desc->n_chunks;
@@ -4493,6 +4533,7 @@ bm_status bm_gpu_codec_delta_for_encode(bm_gpu_codec *ctx, void *src_buf_raw,
                                         const bm_codec_params *params,
                                         bm_codec_info *info)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL) {
         return BM_ERR_ARG;
     }
@@ -4605,7 +4646,7 @@ bm_status bm_gpu_codec_delta_for_encode(bm_gpu_codec *ctx, void *src_buf_raw,
     // BM_CODEC_HETERO: Pass 1 (meta) splits [0, g_b) GPU + [g_b, nb) CPU on
     // 16-block (384B) cache-line boundaries; host scans byte_offset; Pass 2
     // packs on a strictly 128B-aligned payload byte boundary.
-    codec_gpu_cache *c = ctx->cache;
+    codec_gpu_cache *c = lazy_cache_get(ctx);
     if (c->dfor_meta.maxTotalThreadsPerThreadgroup < 128u ||
         c->dfor_pack.maxTotalThreadsPerThreadgroup < 128u) {
         pthread_mutex_unlock(&ctx->lock);

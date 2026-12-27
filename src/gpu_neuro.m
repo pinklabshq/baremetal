@@ -2656,6 +2656,32 @@ struct bm_gpu_neuro {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_neuro_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static neuro_gpu_cache *lazy_cache_build(bm_gpu_neuro *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    neuro_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_neuro_build_lock);
+    if (c->cache == NULL) {
+        neuro_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    neuro_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_neuro_build_lock);
+    return out;
+}
+
+static neuro_gpu_cache *lazy_cache_get(const bm_gpu_neuro *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_neuro *)ctx_in, NULL, 0u);
+}
+
 static uint64_t choose_gpu_items(uint64_t items, double frac, uint64_t step)
 {
     if (step == 0ull || items <= step || frac <= 0.0) return 0ull;
@@ -2922,8 +2948,6 @@ bm_status bm_gpu_neuro_create(void *device, void *queue, bm_neuro_mode mode,
             set_msg(message, message_size, "Metal refused a command queue");
             return BM_ERR_METAL;
         }
-        neuro_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmNeuroScratch *sc = [[BmNeuroScratch alloc] init];
         BmNeuroScratchPool *pool = [[BmNeuroScratchPool alloc] init];
@@ -2945,10 +2969,18 @@ bm_status bm_gpu_neuro_create(void *device, void *queue, bm_neuro_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_sc = sc;
         ctx->enc_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_NEURO_CPU && mode != BM_NEURO_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_neuro_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -3373,6 +3405,7 @@ bm_status bm_gpu_neuro_snn_step_f32_encode(
     void *ro_ptr, size_t ro_off, void *sc_ptr, size_t sc_off, void *sb_ptr,
     size_t sb_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_neuro_snn_desc_check(desc);
     if (st != BM_OK) return st;
@@ -3427,7 +3460,7 @@ bm_status bm_gpu_neuro_snn_step_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        snn_encode_core(enc, ctx->cache, &sb, desc, 1, rp_b, rp_off, ci_b,
+        snn_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 1, rp_b, rp_off, ci_b,
                         ci_off, wt_b, wt_off, inh_b, inh_off, ie_b, ie_off,
                         vi_b, vi_off, mi_b, mi_off, hi_b, hi_off, ni_b, ni_off,
                         wi_b, wi_off, gei_b, gei_off, gii_b, gii_off, ri_b,
@@ -3545,7 +3578,7 @@ bm_status bm_gpu_neuro_snn_step_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        snn_encode_core(enc, ctx->cache, &sb, desc, 1, rp_b, 0u, ci_b, 0u,
+        snn_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 1, rp_b, 0u, ci_b, 0u,
                         wt_b, 0u, inh_b, 0u, ie_b, 0u, vi_b, 0u, mi_b, 0u,
                         hi_b, 0u, ni_b, 0u, wi_b, 0u, gei_b, 0u, gii_b, 0u,
                         ri_b, 0u, vo_b, 0u, mo_b, 0u, ho_b, 0u, no_b, 0u, wo_b,
@@ -3763,6 +3796,7 @@ bm_status bm_gpu_neuro_hines_f32_encode(
     void *iinj_ptr, size_t iinj_off, void *v0_ptr, size_t v0_off, void *vo_ptr,
     size_t vo_off, void *tr_ptr, size_t tr_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_neuro_hines_desc_check(desc);
     if (st != BM_OK) return st;
@@ -3801,7 +3835,7 @@ bm_status bm_gpu_neuro_hines_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        hines_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_trees, 1,
+        hines_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_trees, 1,
                           par_b, par_off, gax_b, gax_off, cm_b, cm_off, gl_b,
                           gl_off, el_b, el_off, gsyn_b, gsyn_off, esyn_b,
                           esyn_off, iinj_b, iinj_off, v0_b, v0_off, vo_b,
@@ -3948,7 +3982,7 @@ bm_status bm_gpu_neuro_hines_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            hines_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)g_items,
+            hines_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, (uint32_t)g_items,
                               0, par_b, 0u, gax_b, 0u, cm_b, 0u, gl_b, 0u,
                               el_b, 0u, gsyn_b, 0u, esyn_b, 0u, iinj_b, 0u,
                               v0_b, 0u, vo_b, 0u, tr_b, 0u, nil, 0u);
@@ -4051,7 +4085,7 @@ bm_status bm_gpu_neuro_hines_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        hines_encode_core(enc, ctx->cache, &sb, desc, 0u, B, 1, par_b, 0u,
+        hines_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, B, 1, par_b, 0u,
                           gax_b, 0u, cm_b, 0u, gl_b, 0u, el_b, 0u, gsyn_b, 0u,
                           esyn_b, 0u, iinj_b, 0u, v0_b, 0u, vo_b, 0u, tr_b, 0u,
                           sum_sc, 0u);
@@ -4327,6 +4361,7 @@ bm_status bm_gpu_neuro_stdp_f32_encode(
     void *xpo_ptr, size_t xpo_off, void *ypo_ptr, size_t ypo_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_neuro_stdp_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4368,7 +4403,7 @@ bm_status bm_gpu_neuro_stdp_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        stdp_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_synapses, 1, 1,
+        stdp_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_synapses, 1, 1,
                          rp_b, rp_off, ci_b, ci_off, wi_b, wi_off, ui_b, ui_off,
                          xi_b, xi_off, pre_b, pre_off, post_b, post_off, xpi_b,
                          xpi_off, ypi_b, ypi_off, wo_b, wo_off, uo_b, uo_off,
@@ -4529,7 +4564,7 @@ bm_status bm_gpu_neuro_stdp_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            stdp_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)g_items,
+            stdp_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, (uint32_t)g_items,
                              0, 0, rp_b, 0u, ci_b, 0u, wi_b, 0u, ui_b, 0u,
                              xi_b, 0u, pre_b, 0u, post_b, 0u, xpi_b, 0u, ypi_b,
                              0u, wo_b, 0u, uo_b, 0u, xo_b, 0u, xpo_b, 0u, ypo_b,
@@ -4633,7 +4668,7 @@ bm_status bm_gpu_neuro_stdp_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        stdp_encode_core(enc, ctx->cache, &sb, desc, 0u, E, 1, 1, rp_b, 0u,
+        stdp_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, E, 1, 1, rp_b, 0u,
                          ci_b, 0u, wi_b, 0u, ui_b, 0u, xi_b, 0u, pre_b, 0u,
                          post_b, 0u, xpi_b, 0u, ypi_b, 0u, wo_b, 0u, uo_b, 0u,
                          xo_b, 0u, xpo_b, 0u, ypo_b, 0u, sum_sc, 0u);
@@ -4918,6 +4953,7 @@ bm_status bm_gpu_neuro_spike_match_f32_encode(
     void *spk_ptr, size_t spk_off, void *spa_ptr, size_t spa_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_neuro_spike_match_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4951,7 +4987,7 @@ bm_status bm_gpu_neuro_spike_match_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        sm_encode_core(enc, ctx->cache, &sb, desc, 0u, t_out, 1, 1,
+        sm_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, t_out, 1, 1,
                        spc_b != nil, rec_b, rec_off, tpl_b, tpl_off, sc_b,
                        sc_off, spc_b, spc_off, spt_b, spt_off, spk_b, spk_off,
                        spa_b, spa_off, sum_b, sum_off);
@@ -5098,7 +5134,7 @@ bm_status bm_gpu_neuro_spike_match_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            sm_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)g_items, 0,
+            sm_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, (uint32_t)g_items, 0,
                            0, gpu_all && want_peaks, rec_b, 0u, tpl_b, 0u, sc_b,
                            0u, spc_b, 0u, spt_b, 0u, spk_b, 0u, spa_b, 0u, nil,
                            0u);
@@ -5202,7 +5238,7 @@ bm_status bm_gpu_neuro_spike_match_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        sm_encode_core(enc, ctx->cache, &sb, desc, 0u, t_out, 1, 1, want_peaks,
+        sm_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, t_out, 1, 1, want_peaks,
                        rec_b, 0u, tpl_b, 0u, sc_b, 0u, spc_b, 0u, spt_b, 0u,
                        spk_b, 0u, spa_b, 0u, sum_sc, 0u);
         [enc endEncoding];
@@ -5494,6 +5530,7 @@ bm_status bm_gpu_neuro_source_loc_f32_encode(
     size_t Y_off, void *J_ptr, size_t J_off, void *nrm_ptr, size_t nrm_off,
     void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_neuro_source_loc_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5523,7 +5560,7 @@ bm_status bm_gpu_neuro_source_loc_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        sloc_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_dipoles, 1,
+        sloc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_dipoles, 1,
                          L_b, L_off, C_b, C_off, Y_b, Y_off, J_b, J_off, nrm_b,
                          nrm_off, sum_b, sum_off);
         [enc endEncoding];
@@ -5624,8 +5661,8 @@ bm_status bm_gpu_neuro_source_loc_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_zero_u32(genc, ctx->cache, sb.st_buf, 0u, 4u);
-                sloc_encode_gram(genc, ctx->cache, &sb, desc, L_b, 0u, C_b, 0u);
+                enc_zero_u32(genc, lazy_cache_get(ctx), sb.st_buf, 0u, 4u);
+                sloc_encode_gram(genc, lazy_cache_get(ctx), &sb, desc, L_b, 0u, C_b, 0u);
                 [genc endEncoding];
                 const uint64_t gsig = ++ctx->signal;
                 [gcb encodeSignalEvent:ctx->event value:gsig];
@@ -5698,7 +5735,7 @@ bm_status bm_gpu_neuro_source_loc_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            sloc_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)g_items,
+            sloc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, (uint32_t)g_items,
                              0, L_b, 0u, C_b, 0u, Y_b, 0u, J_b, 0u, nrm_b, 0u,
                              nil, 0u);
             [enc endEncoding];
@@ -5788,7 +5825,7 @@ bm_status bm_gpu_neuro_source_loc_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        sloc_encode_core(enc, ctx->cache, &sb, desc, 0u, D, 1, L_b, 0u, C_b, 0u,
+        sloc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, D, 1, L_b, 0u, C_b, 0u,
                          Y_b, 0u, J_b, 0u, nrm_b, 0u, sum_sc, 0u);
         [enc endEncoding];
         double gpu_ns = 0.0;
@@ -6050,6 +6087,7 @@ bm_status bm_gpu_neuro_connectome_f32_encode(
     size_t ord_off, void *bld_ptr, size_t bld_off, void *trj_ptr,
     size_t trj_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_neuro_connectome_desc_check(desc);
     if (st != BM_OK) return st;
@@ -6086,7 +6124,7 @@ bm_status bm_gpu_neuro_connectome_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        conn_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_realizations,
+        conn_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_realizations,
                          1, W_b, W_off, s0i_b, s0i_off, s1i_b, s1i_off, ee_b,
                          ee_off, ei_b, ei_off, s0o_b, s0o_off, s1o_b, s1o_off,
                          ord_b, ord_off, bld_b, bld_off, trj_b, trj_off, sum_b,
@@ -6234,7 +6272,7 @@ bm_status bm_gpu_neuro_connectome_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            conn_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)g_items,
+            conn_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, (uint32_t)g_items,
                              0, W_b, 0u, s0i_b, 0u, s1i_b, 0u, ee_b, 0u, ei_b,
                              0u, s0o_b, 0u, s1o_b, 0u, ord_b, 0u, bld_b, 0u,
                              trj_b, 0u, nil, 0u);
@@ -6338,7 +6376,7 @@ bm_status bm_gpu_neuro_connectome_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        conn_encode_core(enc, ctx->cache, &sb, desc, 0u, B, 1, W_b, 0u, s0i_b,
+        conn_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, B, 1, W_b, 0u, s0i_b,
                          0u, s1i_b, 0u, ee_b, 0u, ei_b, 0u, s0o_b, 0u, s1o_b,
                          0u, ord_b, 0u, bld_b, 0u, trj_b, 0u, sum_sc, 0u);
         [enc endEncoding];

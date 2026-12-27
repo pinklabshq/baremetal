@@ -3779,6 +3779,32 @@ struct bm_gpu_gp {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_gp_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static gp_gpu_cache *lazy_cache_build(bm_gpu_gp *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    gp_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_gp_build_lock);
+    if (c->cache == NULL) {
+        gp_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    gp_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_gp_build_lock);
+    return out;
+}
+
+static gp_gpu_cache *lazy_cache_get(const bm_gpu_gp *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_gp *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_gp *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + GP_GPU_SPIN_TIMEOUT_NS;
@@ -4022,10 +4048,6 @@ bm_status bm_gpu_gp_create(void *device, void *queue, bm_gp_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        gp_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
         bm_gpu_gp *eng = (bm_gpu_gp *)calloc(1u, sizeof *eng);
         if (eng == NULL) {
             set_msg(message, message_size, "out of memory for bm_gpu_gp");
@@ -4036,7 +4058,6 @@ bm_status bm_gpu_gp_create(void *device, void *queue, bm_gp_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = [[BmGpScratch alloc] init];
         eng->encode_pool = [[BmGpScratchPool alloc] init];
         eng->user_split_frac = 0.0f;
@@ -4051,6 +4072,15 @@ bm_status bm_gpu_gp_create(void *device, void *queue, bm_gp_mode mode,
             return BM_ERR_MEMORY;
         }
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GP_CPU && mode != BM_GP_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_gp_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4569,7 +4599,8 @@ static bm_status encode_kernel_impl(
     id<MTLBuffer> k_b, size_t k_off, id<MTLBuffer> sum_b, size_t sum_off,
     uint32_t r_start, uint32_t r_end, int mirror_sym)
 {
-    bm_status st = check_prep_kernel_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_prep_kernel_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t n = desc->n, m = desc->m, d = desc->d;
     const int sym = (desc->flags & BM_GP_KERNEL_SYMMETRIC) != 0u;
@@ -4593,20 +4624,20 @@ static bm_status encode_kernel_impl(
     const uint32_t sgm_gx = ((rows + 63u) / 64u) * ((m + 63u) / 64u);
     const uint32_t dir_gx = (m + 31u) / 32u;
     const uint32_t dir_gy = (rows + 31u) / 32u;
-    enc_prep_xy(enc, eng->cache, sc, x_b, x_off, sym ? x_b : y_b,
+    enc_prep_xy(enc, lazy_cache_get(eng), sc, x_b, x_off, sym ? x_b : y_b,
                 sym ? x_off : y_off, ls_b, ls_off, n, m, d, &desc->kernel,
                 sgm_gx, 1u, dir_gx, dir_gy, 1);
 
     uint32_t kflags = desc->flags & 3u;
     if (mirror_sym) kflags |= 8u;
-    enc_kernel_dispatch(enc, eng->cache, sc, x_b, x_off, sym ? x_b : y_b,
+    enc_kernel_dispatch(enc, lazy_cache_get(eng), sc, x_b, x_off, sym ? x_b : y_b,
                         sym ? x_off : y_off, k_b, k_off, nil, 0u, r_start,
                         r_end, n, m, d, 0u, &desc->kernel, kflags);
 
     if (sum_b != nil) {
         gpu_kern_p kp = {r_start, r_end, n, m, d, (uint32_t)desc->kernel.type,
                          kflags,  0u,    0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f};
-        [enc setComputePipelineState:eng->cache->kernel_summary];
+        [enc setComputePipelineState:lazy_cache_get(eng)->kernel_summary];
         [enc setBuffer:k_b offset:k_off atIndex:0];
         [enc setBuffer:sc->_sh[GP_SC_SH_STATE] offset:0u atIndex:1];
         [enc setBuffer:sum_b offset:sum_off atIndex:2];
@@ -4627,7 +4658,8 @@ static bm_status encode_mvm_impl(bm_gpu_gp *eng, id<MTLCommandBuffer> cb,
                                  id<MTLBuffer> sum_b, size_t sum_off,
                                  uint32_t r_start, uint32_t r_end)
 {
-    bm_status st = check_mvm_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_mvm_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t n = desc->n, d = desc->d, rc = desc->r;
     if (!ensure_sh(sc, eng->dev, GP_SC_SH_STATE, sizeof(gpu_prep_state)) ||
@@ -4647,10 +4679,10 @@ static bm_status encode_mvm_impl(bm_gpu_gp *eng, id<MTLCommandBuffer> cb,
     const uint32_t dir_gy = (rc + 15u) / 16u;
 
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
-    enc_zero_u32(enc, eng->cache, st_b, 0u,
+    enc_zero_u32(enc, lazy_cache_get(eng), st_b, 0u,
                  (uint32_t)(sizeof(gpu_prep_state) / sizeof(uint32_t)));
-    enc_check_vec_finite(enc, eng->cache, v_b, v_off, st_b, n * rc);
-    enc_prep_xy(enc, eng->cache, sc, x_b, x_off, x_b, x_off, ls_b, ls_off, n, n,
+    enc_check_vec_finite(enc, lazy_cache_get(eng), v_b, v_off, st_b, n * rc);
+    enc_prep_xy(enc, lazy_cache_get(eng), sc, x_b, x_off, x_b, x_off, ls_b, ls_off, n, n,
                 d, &desc->kernel, sgm_gx, sgm_gy, dir_gx, dir_gy, 0);
 
     const float sf2 = desc->kernel.signal_std * desc->kernel.signal_std;
@@ -4661,7 +4693,7 @@ static bm_status encode_mvm_impl(bm_gpu_gp *eng, id<MTLCommandBuffer> cb,
     gpu_mvm_p mp = {r_start, r_end, n,   d,   rc,   (uint32_t)desc->kernel.type,
                     0u,      0u,    sf2, sn2, desc->kernel.rq_alpha, inv_2a};
 
-    [enc setComputePipelineState:eng->cache->mvm_sgm];
+    [enc setComputePipelineState:lazy_cache_get(eng)->mvm_sgm];
     [enc setBuffer:sc->_priv[GP_SC_XS] offset:0u atIndex:0];
     [enc setBuffer:sc->_priv[GP_SC_NX] offset:0u atIndex:1];
     [enc setBuffer:v_b offset:v_off atIndex:2];
@@ -4672,7 +4704,7 @@ static bm_status encode_mvm_impl(bm_gpu_gp *eng, id<MTLCommandBuffer> cb,
                            indirectBufferOffset:offsetof(gpu_prep_state, ind_sgm)
                           threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-    [enc setComputePipelineState:eng->cache->mvm_direct];
+    [enc setComputePipelineState:lazy_cache_get(eng)->mvm_direct];
     [enc setBuffer:x_b offset:x_off atIndex:0];
     [enc setBuffer:sc->_priv[GP_SC_INV_LS] offset:0u atIndex:1];
     [enc setBuffer:v_b offset:v_off atIndex:2];
@@ -4685,7 +4717,7 @@ static bm_status encode_mvm_impl(bm_gpu_gp *eng, id<MTLCommandBuffer> cb,
 
     if (sum_b != nil) {
         uint32_t tot = n * rc;
-        [enc setComputePipelineState:eng->cache->mvm_summary];
+        [enc setComputePipelineState:lazy_cache_get(eng)->mvm_summary];
         [enc setBuffer:y_b offset:y_off atIndex:0];
         [enc setBuffer:st_b offset:0u atIndex:1];
         [enc setBuffer:sum_b offset:sum_off atIndex:2];
@@ -4704,7 +4736,8 @@ static bm_status encode_fit_exact_impl(
     id<MTLBuffer> l_b, size_t l_off, id<MTLBuffer> alpha_b, size_t alpha_off,
     id<MTLBuffer> grad_b, size_t grad_off, id<MTLBuffer> sum_b, size_t sum_off)
 {
-    bm_status st = check_fit_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_fit_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t n = desc->n, d = desc->d;
     const uint32_t ng = red_groups_for(n);
@@ -4734,7 +4767,7 @@ static bm_status encode_fit_exact_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    gp_gpu_cache *c = eng->cache;
+    gp_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
     id<MTLBuffer> dummy_w = sc->_priv[GP_SC_AUX7];
     enc_zero_u32(enc, c, st_b, 0u,
@@ -4898,7 +4931,8 @@ static bm_status encode_predict_impl(
     id<MTLBuffer> cov_b, size_t cov_off, id<MTLBuffer> sum_b, size_t sum_off,
     uint32_t t_start, uint32_t t_end)
 {
-    bm_status st = check_predict_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_predict_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t nt = desc->n_train;
     const uint32_t cur_test = t_end - t_start;
@@ -4929,7 +4963,7 @@ static bm_status encode_predict_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    gp_gpu_cache *c = eng->cache;
+    gp_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
     id<MTLBuffer> dummy_w = sc->_priv[GP_SC_AUX7];
     enc_zero_u32(enc, c, st_b, 0u,
@@ -5051,7 +5085,8 @@ static bm_status encode_sgpr_fit_impl(
     id<MTLBuffer> sum_b, size_t sum_off, uint32_t r_start, uint32_t r_end,
     id<MTLBuffer> precomp_lm_inv_t, int full_fit)
 {
-    bm_status st = check_sgpr_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_sgpr_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t n_sub = r_end - r_start;
     const uint32_t m = desc->m, d = desc->d;
@@ -5101,7 +5136,7 @@ static bm_status encode_sgpr_fit_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    gp_gpu_cache *c = eng->cache;
+    gp_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
     id<MTLBuffer> a_df = sc->_sh[GP_SC_SH_A_DF];
     id<MTLBuffer> c_df = sc->_sh[GP_SC_SH_C_DF];
@@ -5353,7 +5388,8 @@ static bm_status encode_sgpr_predict_impl(
     id<MTLBuffer> var_b, size_t var_off, id<MTLBuffer> sum_b, size_t sum_off,
     uint32_t t_start, uint32_t t_end)
 {
-    bm_status st = check_predict_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_predict_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t m = desc->m;
     const uint32_t cur_test = t_end - t_start;
@@ -5381,7 +5417,7 @@ static bm_status encode_sgpr_predict_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    gp_gpu_cache *c = eng->cache;
+    gp_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
     id<MTLBuffer> dummy_w = sc->_priv[GP_SC_AUX7];
     enc_zero_u32(enc, c, st_b, 0u,
@@ -5475,7 +5511,8 @@ static bm_status encode_cg_solve_impl(
     id<MTLBuffer> ls_b, size_t ls_off, id<MTLBuffer> b_b, size_t b_off,
     id<MTLBuffer> v_b, size_t v_off, id<MTLBuffer> sum_b, size_t sum_off)
 {
-    bm_status st = check_cg_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_cg_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t n = desc->n, d = desc->d, rc = desc->r;
     const uint32_t max_iters =
@@ -5515,7 +5552,7 @@ static bm_status encode_cg_solve_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    gp_gpu_cache *c = eng->cache;
+    gp_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
     id<MTLBuffer> r_buf = sc->_priv[GP_SC_AUX0];
     id<MTLBuffer> z_buf = sc->_priv[GP_SC_AUX1];
@@ -5901,7 +5938,8 @@ static bm_status encode_acq_impl(
     id<MTLBuffer> bidx_b, size_t bidx_off, id<MTLBuffer> sum_b, size_t sum_off,
     uint32_t c_start, uint32_t c_end)
 {
-    bm_status st = check_acq_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_acq_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t span = c_end - c_start;
     const uint32_t ng = red_groups_for(span);
@@ -5923,7 +5961,7 @@ static bm_status encode_acq_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    gp_gpu_cache *c = eng->cache;
+    gp_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[GP_SC_SH_STATE];
     id<MTLBuffer> dummy_w = sc->_priv[GP_SC_AUX7];
     enc_zero_u32(enc, c, st_b, 0u,

@@ -2337,6 +2337,32 @@ struct bm_gpu_sph {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_sph_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static sph_gpu_cache *lazy_cache_build(bm_gpu_sph *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    sph_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_sph_build_lock);
+    if (c->cache == NULL) {
+        sph_gpu_cache *built = get_sph_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    sph_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_sph_build_lock);
+    return out;
+}
+
+static sph_gpu_cache *lazy_cache_get(const bm_gpu_sph *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_sph *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_sph *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + SPH_GPU_SPIN_TIMEOUT_NS;
@@ -2587,8 +2613,6 @@ bm_status bm_gpu_sph_create(void *device, void *queue, bm_sph_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        sph_gpu_cache *cache = get_sph_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmSphScratch *sync_sc = [[BmSphScratch alloc] init];
         BmSphScratchPool *pool = [[BmSphScratchPool alloc] init];
@@ -2607,11 +2631,19 @@ bm_status bm_gpu_sph_create(void *device, void *queue, bm_sph_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SPH_CPU && mode != BM_SPH_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_sph_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2873,7 +2905,8 @@ static bm_status encode_build_grid_core(
     size_t sum_off, id<MTLBuffer> cnt_buf, size_t cnt_off,
     const bm_sph_build_grid_params *params)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     if (!check_grid_psos(c)) return BM_ERR_UNSUPPORTED;
     if (!prealloc_grid_scratch(sc, eng->dev, params->n)) return BM_ERR_METAL;
 
@@ -2905,7 +2938,8 @@ static bm_status encode_density_core(
     id<MTLBuffer> cnt_buf, size_t cnt_off, const bm_sph_density_params *params,
     uint32_t p_start, uint32_t p_count, int check_all_cells)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     if (!check_tg_fit(c->density, 256u) ||
         (check_all_cells && !check_tg_fit(c->check_cells, 256u))) {
         return BM_ERR_UNSUPPORTED;
@@ -2990,7 +3024,8 @@ static bm_status encode_normals_core(
     const bm_sph_forces_params *params, uint32_t p_start, uint32_t p_count,
     int check_all_cells)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     if (!check_tg_fit(c->normals, 256u) ||
         (check_all_cells && !check_tg_fit(c->check_cells, 256u))) {
         return BM_ERR_UNSUPPORTED;
@@ -3065,7 +3100,8 @@ static bm_status encode_forces_core(
     const bm_sph_forces_params *params, uint32_t p_start, uint32_t p_count,
     int check_all_cells)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     const int need_nrm =
         (params->surface_tension > 0.0f && ext_nrm_buf == nil);
     if (!check_tg_fit(c->forces, 256u) ||
@@ -3204,7 +3240,8 @@ static bm_status encode_wcsph_core(
     id<MTLBuffer> sum_buf, size_t sum_off, id<MTLBuffer> cnt_buf,
     size_t cnt_off, const bm_sph_wcsph_params *params)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t n = params->n;
     const uint32_t ncells = params->grid.nx * params->grid.ny * params->grid.nz;
     const int need_nrm = (params->surface_tension > 0.0f);
@@ -3461,7 +3498,8 @@ static bm_status encode_dfsph_core(
     id<MTLBuffer> sum_buf, size_t sum_off, id<MTLBuffer> cnt_buf,
     size_t cnt_off, const bm_sph_dfsph_params *params)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t n = params->n;
     const uint32_t ncells = params->grid.nx * params->grid.ny * params->grid.nz;
     const uint32_t num_tgs = (n + 255u) / 256u;
@@ -3946,7 +3984,8 @@ static bm_status encode_query_core(
     size_t cnt_off, const bm_sph_query_params *params, uint32_t p_start,
     uint32_t p_count, int check_all_cells)
 {
-    sph_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    sph_gpu_cache *c = lazy_cache_get(eng);
     const int use_sg = (params->n_channels >= 8u);
     id<MTLComputePipelineState> pso = use_sg ? c->query_sg : c->query_small;
     const uint32_t tg_sz = 256u;

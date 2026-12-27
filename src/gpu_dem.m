@@ -2927,6 +2927,32 @@ struct bm_gpu_dem {
     uint32_t next_evict[DOP_COUNT];
 };
 
+static pthread_mutex_t g_dem_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static dem_gpu_cache *lazy_cache_build(bm_gpu_dem *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    dem_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_dem_build_lock);
+    if (c->cache == NULL) {
+        dem_gpu_cache *built = get_dem_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    dem_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_dem_build_lock);
+    return out;
+}
+
+static dem_gpu_cache *lazy_cache_get(const bm_gpu_dem *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_dem *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t dem_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                      uint64_t c, uint64_t d)
 {
@@ -3113,8 +3139,6 @@ bm_status bm_gpu_dem_create(void *device, void *queue, bm_dem_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        dem_gpu_cache *cache = get_dem_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmDemScratchPool *pool = [[BmDemScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -3127,11 +3151,19 @@ bm_status bm_gpu_dem_create(void *device, void *queue, bm_dem_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_DEM_CPU && mode != BM_DEM_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_dem_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -3387,6 +3419,7 @@ static bm_status encode_broadphase_internal(
     bm_dem_buf pairs_out, bm_dem_buf pair_count_out, bm_dem_buf summary,
     const bm_dem_broadphase_params *params, BmDemScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_dem_broadphase_params_check(params);
     if (st != BM_OK) return st;
@@ -3430,7 +3463,7 @@ static bm_status encode_broadphase_internal(
     dem_mtl_range ins[1] = {{pos_b, pos_rad.off, pos_len}};
     if (check_mtl_overlaps(outs, 5u, ins, 1u)) return BM_ERR_ARG;
 
-    const dem_gpu_cache *c = ctx->cache;
+    const dem_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, DEM_TG) ||
         !pso_fits(c, K_SCAN_BLOCKS, DEM_TG) ||
         !pso_fits(c, K_SCAN_ADD, DEM_TG) || !pso_fits(c, K_BP_BIN, DEM_TG) ||
@@ -3559,6 +3592,7 @@ static bm_status encode_forces_internal(
     bm_dem_buf summary, const bm_dem_forces_params *params, uint32_t i_start,
     uint32_t i_end, int want_summary, BmDemScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_dem_forces_params_check(params);
     if (st != BM_OK) return st;
@@ -3628,7 +3662,7 @@ static bm_status encode_forces_internal(
     st = bm_dem_build_pair_table(params->materials, params->n_materials, pm_tab);
     if (st != BM_OK) return st;
 
-    const dem_gpu_cache *c = ctx->cache;
+    const dem_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, DEM_TG) ||
         !pso_fits(c, K_VALIDATE_GRID, DEM_TG) ||
         !pso_fits(c, K_FORCES_EVAL, DEM_TG) ||
@@ -3759,6 +3793,7 @@ static bm_status encode_step_internal(
     const bm_dem_step_params *params, uint32_t batch_override, int want_summary,
     BmDemScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_dem_step_params_check(params);
     if (st != BM_OK) return st;
@@ -3834,7 +3869,7 @@ static bm_status encode_step_internal(
     st = bm_dem_build_pair_table(params->materials, params->n_materials, pm_tab);
     if (st != BM_OK) return st;
 
-    const dem_gpu_cache *c = ctx->cache;
+    const dem_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, DEM_TG) || !pso_fits(c, K_COPY_U32, DEM_TG) ||
         !pso_fits(c, K_SCAN_BLOCKS, DEM_TG) ||
         !pso_fits(c, K_SCAN_ADD, DEM_TG) || !pso_fits(c, K_BP_BIN, DEM_TG) ||
@@ -4066,6 +4101,7 @@ static bm_status encode_clump_step_internal(
     bm_dem_buf summary, const bm_dem_clump_step_params *params,
     uint32_t batch_override, int want_summary, BmDemScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_dem_clump_step_params_check(params);
     if (st != BM_OK) return st;
@@ -4161,7 +4197,7 @@ static bm_status encode_clump_step_internal(
     st = bm_dem_build_pair_table(params->materials, params->n_materials, pm_tab);
     if (st != BM_OK) return st;
 
-    const dem_gpu_cache *c = ctx->cache;
+    const dem_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, DEM_TG) || !pso_fits(c, K_COPY_U32, DEM_TG) ||
         !pso_fits(c, K_SCAN_BLOCKS, DEM_TG) ||
         !pso_fits(c, K_SCAN_ADD, DEM_TG) || !pso_fits(c, K_BP_BIN, DEM_TG) ||
@@ -4421,6 +4457,7 @@ static bm_status encode_diagnostics_internal(
     const bm_dem_diagnostics_params *params, uint32_t i_start, uint32_t i_end,
     const float *override_mean_vel, BmDemScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_dem_diagnostics_params_check(params);
     if (st != BM_OK) return st;
@@ -4504,7 +4541,7 @@ static bm_status encode_diagnostics_internal(
     st = bm_dem_build_pair_table(params->materials, params->n_materials, pm_tab);
     if (st != BM_OK) return st;
 
-    const dem_gpu_cache *c = ctx->cache;
+    const dem_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, DEM_TG) ||
         !pso_fits(c, K_VALIDATE_GRID, DEM_TG) ||
         !pso_fits(c, K_DIAG_MEAN_P1, DEM_TG) ||
@@ -4866,7 +4903,7 @@ bm_status bm_gpu_dem_broadphase_f32(bm_gpu_dem *ctx, bm_dem_buf pos_rad,
                     [ctx->pool recycle:sc];
                     return BM_ERR_METAL;
                 }
-                const dem_gpu_cache *c = ctx->cache;
+                const dem_gpu_cache *c = lazy_cache_get(ctx);
                 DemGridP gp = make_grid_p(&params->grid, params->skin, n, 1u);
 
                 // Step A: Build cells on GPU (deterministic CSR)
@@ -5856,7 +5893,7 @@ bm_status bm_gpu_dem_clump_step_f32(
                     return BM_ERR_ARG;
                 }
 
-                const dem_gpu_cache *c = ctx->cache;
+                const dem_gpu_cache *c = lazy_cache_get(ctx);
                 if (!pso_fits(c, K_ZERO_U32, DEM_TG) ||
                     !pso_fits(c, K_COPY_U32, DEM_TG) ||
                     !pso_fits(c, K_SCAN_BLOCKS, DEM_TG) ||

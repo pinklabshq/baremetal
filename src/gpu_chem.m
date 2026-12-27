@@ -4115,6 +4115,32 @@ struct bm_gpu_chem {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_chem_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static chem_gpu_cache *lazy_cache_build(bm_gpu_chem *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    chem_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_chem_build_lock);
+    if (c->cache == NULL) {
+        chem_gpu_cache *built = get_chem_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    chem_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_chem_build_lock);
+    return out;
+}
+
+static chem_gpu_cache *lazy_cache_get(const bm_gpu_chem *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_chem *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_chem *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + CHEM_GPU_SPIN_TIMEOUT_NS;
@@ -4397,8 +4423,6 @@ bm_status bm_gpu_chem_create(void *device, void *queue, bm_chem_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        chem_gpu_cache *cache = get_chem_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmChemScratch *sync_sc = [[BmChemScratch alloc] init];
         BmChemScratchPool *pool = [[BmChemScratchPool alloc] init];
@@ -4417,11 +4441,19 @@ bm_status bm_gpu_chem_create(void *device, void *queue, bm_chem_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CHEM_CPU && mode != BM_CHEM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_chem_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4625,7 +4657,8 @@ static bm_status encode_one_electron_core(
     const bm_chem_one_electron_params *params, uint32_t row_start,
     uint32_t row_end, uint32_t mirror_lower)
 {
-    chem_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    chem_gpu_cache *c = lazy_cache_get(eng);
     const bm_chem_basis_desc *b = &params->basis;
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
@@ -4721,7 +4754,8 @@ static bm_status encode_eri_core(
     id<MTLBuffer> cnt_buf, size_t cnt_off, const bm_chem_eri_params *params,
     uint32_t q_start, uint32_t q_count)
 {
-    chem_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    chem_gpu_cache *c = lazy_cache_get(eng);
     const bm_chem_basis_desc *b = &params->basis;
     const int use_sw = params->schwarz_tol > 0.0f;
     const int use_precomp = (b->n_bf <= 128u && q_count >= 512u);
@@ -4946,7 +4980,8 @@ static bm_status encode_fock_core(
     size_t cnt_off, const bm_chem_fock_params *params, uint32_t row_start,
     uint32_t row_end, uint32_t mirror_lower)
 {
-    chem_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    chem_gpu_cache *c = lazy_cache_get(eng);
     const bm_chem_basis_desc *b = &params->basis;
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
@@ -5086,7 +5121,8 @@ static bm_status encode_rhf_scf_core(
     id<MTLBuffer> sum_buf, size_t sum_off, id<MTLBuffer> cnt_buf,
     size_t cnt_off, const bm_chem_rhf_scf_params *params)
 {
-    chem_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    chem_gpu_cache *c = lazy_cache_get(eng);
     const bm_chem_basis_desc *b = &params->basis;
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
@@ -5557,7 +5593,8 @@ static bm_status encode_dft_xc_core(
     size_t sum_off, id<MTLBuffer> cnt_buf, size_t cnt_off,
     const bm_chem_dft_xc_params *params, uint32_t g_start, uint32_t g_count)
 {
-    chem_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    chem_gpu_cache *c = lazy_cache_get(eng);
     const bm_chem_basis_desc *b = &params->basis;
     const uint32_t is_pbe = (params->functional == BM_CHEM_XC_PBE) ? 1u : 0u;
     if (!check_tg_fit(c->zero_u32, 32u) || !check_tg_fit(c->zero_f32, 256u) ||

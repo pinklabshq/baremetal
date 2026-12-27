@@ -2080,6 +2080,32 @@ struct bm_gpu_solver {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_solver_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static solver_gpu_cache *lazy_cache_build(bm_gpu_solver *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    solver_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_solver_build_lock);
+    if (c->cache == NULL) {
+        solver_gpu_cache *built = get_solver_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    solver_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_solver_build_lock);
+    return out;
+}
+
+static solver_gpu_cache *lazy_cache_get(const bm_gpu_solver *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_solver *)ctx_in, NULL, 0u);
+}
+
 static id<MTLBuffer> upload_private_buf(id<MTLDevice> dev,
                                         id<MTLCommandQueue> q, const void *src,
                                         size_t bytes)
@@ -2371,7 +2397,7 @@ static void encode_long_spmv(const bm_gpu_solver *plan,
     if (plan->n_long == 0u || plan->n_chunks == 0u) {
         return;
     }
-    [enc setComputePipelineState:plan->cache->spmv_long_chunk];
+    [enc setComputePipelineState:lazy_cache_get(plan)->spmv_long_chunk];
     [enc setBuffer:plan->col_idx_buf offset:0 atIndex:0];
     [enc setBuffer:plan->values_buf offset:0 atIndex:1];
     [enc setBuffer:x_buf offset:x_off atIndex:2];
@@ -2382,7 +2408,7 @@ static void encode_long_spmv(const bm_gpu_solver *plan,
     [enc dispatchThreadgroups:MTLSizeMake(plan->n_chunks, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1)];
 
-    [enc setComputePipelineState:plan->cache->spmv_long_reduce];
+    [enc setComputePipelineState:lazy_cache_get(plan)->spmv_long_reduce];
     [enc setBuffer:plan->long_rows_buf offset:0 atIndex:0];
     [enc setBuffer:sc->_buf[SC_LONG_PART] offset:0 atIndex:1];
     [enc setBuffer:y_buf offset:y_off atIndex:2];
@@ -2433,7 +2459,7 @@ static void encode_pcg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (zero_x) {
-        [enc setComputePipelineState:plan->cache->zero_f32];
+        [enc setComputePipelineState:lazy_cache_get(plan)->zero_f32];
         [enc setBuffer:xb offset:x_off atIndex:0];
         [enc setBytes:pr length:sizeof *pr atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
@@ -2443,14 +2469,14 @@ static void encode_pcg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
         encode_long_spmv(plan, enc, sc, SC_STATE_0, xb, x_off,
                          sc->_buf[SC_VEC_3], 0, pr);
     } else if (zero_x && plan->n_long > 0u) {
-        [enc setComputePipelineState:plan->cache->zero_f32];
+        [enc setComputePipelineState:lazy_cache_get(plan)->zero_f32];
         [enc setBuffer:sc->_buf[SC_VEC_3] offset:0 atIndex:0];
         [enc setBytes:pr length:sizeof *pr atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1)];
     }
 
-    [enc setComputePipelineState:plan->cache->pcg_init_res];
+    [enc setComputePipelineState:lazy_cache_get(plan)->pcg_init_res];
     [enc setBuffer:plan->row_ptr_buf offset:0 atIndex:0];
     [enc setBuffer:plan->col_idx_buf offset:0 atIndex:1];
     [enc setBuffer:plan->values_buf offset:0 atIndex:2];
@@ -2464,7 +2490,7 @@ static void encode_pcg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
     [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1)];
 
-    [enc setComputePipelineState:plan->cache->pcg_init_precond];
+    [enc setComputePipelineState:lazy_cache_get(plan)->pcg_init_precond];
     [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:0];
     [enc setBuffer:plan->m_inv_buf offset:0 atIndex:1];
     [enc setBuffer:plan->blk_inv_buf offset:0 atIndex:2];
@@ -2478,7 +2504,7 @@ static void encode_pcg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
     [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1)];
 
-    [enc setComputePipelineState:plan->cache->pcg_init_rz];
+    [enc setComputePipelineState:lazy_cache_get(plan)->pcg_init_rz];
     [enc setBuffer:sc->_buf[SC_PART_2] offset:0 atIndex:0];
     [enc setBuffer:sc->_buf[SC_STATE_0] offset:0 atIndex:1];
     [enc setBytes:pr length:sizeof *pr atIndex:2];
@@ -2494,8 +2520,8 @@ static void encode_pcg_steps(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
 {
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     id<MTLComputePipelineState> spmv_pso = plan->use_sub8
-                                               ? plan->cache->pcg_spmv_dot_sub8
-                                               : plan->cache->pcg_spmv_dot_1t;
+                                               ? lazy_cache_get(plan)->pcg_spmv_dot_sub8
+                                               : lazy_cache_get(plan)->pcg_spmv_dot_1t;
     const MTLSize grid = MTLSizeMake(plan->ntg, 1, 1);
     const MTLSize tg = MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1);
 
@@ -2514,7 +2540,7 @@ static void encode_pcg_steps(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
         [enc setBytes:pr length:sizeof *pr atIndex:7];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        [enc setComputePipelineState:plan->cache->pcg_vec_update];
+        [enc setComputePipelineState:lazy_cache_get(plan)->pcg_vec_update];
         [enc setBuffer:xb offset:x_off atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_2] offset:0 atIndex:1];
         [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:2];
@@ -2530,7 +2556,7 @@ static void encode_pcg_steps(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
         [enc setBytes:pr length:sizeof *pr atIndex:12];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        [enc setComputePipelineState:plan->cache->pcg_p_update];
+        [enc setComputePipelineState:lazy_cache_get(plan)->pcg_p_update];
         [enc setBuffer:sc->_buf[SC_VEC_1] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_2] offset:0 atIndex:1];
         [enc setBuffer:sc->_buf[SC_PART_2] offset:0 atIndex:2];
@@ -2559,7 +2585,7 @@ static void encode_bicg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (zero_x) {
-        [enc setComputePipelineState:plan->cache->zero_f32];
+        [enc setComputePipelineState:lazy_cache_get(plan)->zero_f32];
         [enc setBuffer:xb offset:x_off atIndex:0];
         [enc setBytes:pr length:sizeof *pr atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
@@ -2569,14 +2595,14 @@ static void encode_bicg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
         encode_long_spmv(plan, enc, sc, SC_STATE_0, xb, x_off,
                          sc->_buf[SC_VEC_4], 0, pr);
     } else if (zero_x && plan->n_long > 0u) {
-        [enc setComputePipelineState:plan->cache->zero_f32];
+        [enc setComputePipelineState:lazy_cache_get(plan)->zero_f32];
         [enc setBuffer:sc->_buf[SC_VEC_4] offset:0 atIndex:0];
         [enc setBytes:pr length:sizeof *pr atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1)];
     }
 
-    [enc setComputePipelineState:plan->cache->pcg_init_res];
+    [enc setComputePipelineState:lazy_cache_get(plan)->pcg_init_res];
     [enc setBuffer:plan->row_ptr_buf offset:0 atIndex:0];
     [enc setBuffer:plan->col_idx_buf offset:0 atIndex:1];
     [enc setBuffer:plan->values_buf offset:0 atIndex:2];
@@ -2590,7 +2616,7 @@ static void encode_bicg_init(const bm_gpu_solver *plan, id<MTLCommandBuffer> cb,
     [enc dispatchThreadgroups:MTLSizeMake(plan->ntg, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1)];
 
-    [enc setComputePipelineState:plan->cache->bicg_init_precond];
+    [enc setComputePipelineState:lazy_cache_get(plan)->bicg_init_precond];
     [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:0];
     [enc setBuffer:plan->m_inv_buf offset:0 atIndex:1];
     [enc setBuffer:plan->blk_inv_buf offset:0 atIndex:2];
@@ -2613,11 +2639,11 @@ static void encode_bicg_steps(const bm_gpu_solver *plan,
 {
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     id<MTLComputePipelineState> spmv_v = plan->use_sub8
-                                             ? plan->cache->bicg_spmv_v_sub8
-                                             : plan->cache->bicg_spmv_v_1t;
+                                             ? lazy_cache_get(plan)->bicg_spmv_v_sub8
+                                             : lazy_cache_get(plan)->bicg_spmv_v_1t;
     id<MTLComputePipelineState> spmv_t = plan->use_sub8
-                                             ? plan->cache->bicg_spmv_t_sub8
-                                             : plan->cache->bicg_spmv_t_1t;
+                                             ? lazy_cache_get(plan)->bicg_spmv_t_sub8
+                                             : lazy_cache_get(plan)->bicg_spmv_t_1t;
     const MTLSize grid = MTLSizeMake(plan->ntg, 1, 1);
     const MTLSize tg = MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1);
 
@@ -2637,7 +2663,7 @@ static void encode_bicg_steps(const bm_gpu_solver *plan,
         [enc setBytes:pr length:sizeof *pr atIndex:8];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        [enc setComputePipelineState:plan->cache->bicg_s_update];
+        [enc setComputePipelineState:lazy_cache_get(plan)->bicg_s_update];
         [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_4] offset:0 atIndex:1];
         [enc setBuffer:plan->m_inv_buf offset:0 atIndex:2];
@@ -2671,7 +2697,7 @@ static void encode_bicg_steps(const bm_gpu_solver *plan,
         [enc setBytes:pr length:sizeof *pr atIndex:13];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        [enc setComputePipelineState:plan->cache->bicg_xr_update];
+        [enc setComputePipelineState:lazy_cache_get(plan)->bicg_xr_update];
         [enc setBuffer:xb offset:x_off atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:1];
         [enc setBuffer:sc->_buf[SC_VEC_3] offset:0 atIndex:2];
@@ -2688,7 +2714,7 @@ static void encode_bicg_steps(const bm_gpu_solver *plan,
         [enc setBytes:pr length:sizeof *pr atIndex:13];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-        [enc setComputePipelineState:plan->cache->bicg_p_update];
+        [enc setComputePipelineState:lazy_cache_get(plan)->bicg_p_update];
         [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_4] offset:0 atIndex:1];
         [enc setBuffer:plan->m_inv_buf offset:0 atIndex:2];
@@ -2733,11 +2759,11 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
     const MTLSize grid = MTLSizeMake(plan->ntg, 1, 1);
     const MTLSize tg = MTLSizeMake(SOLVER_GPU_TG_SIZE, 1, 1);
     id<MTLComputePipelineState> spmv_pso = plan->use_sub8
-                                               ? plan->cache->gmres_spmv_sub8
-                                               : plan->cache->gmres_spmv_1t;
+                                               ? lazy_cache_get(plan)->gmres_spmv_sub8
+                                               : lazy_cache_get(plan)->gmres_spmv_1t;
 
     if (is_first_cb && zero_x) {
-        [enc setComputePipelineState:plan->cache->zero_f32];
+        [enc setComputePipelineState:lazy_cache_get(plan)->zero_f32];
         [enc setBuffer:xb offset:x_off atIndex:0];
         [enc setBytes:&pr length:sizeof pr atIndex:1];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -2748,13 +2774,13 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
         encode_long_spmv(plan, enc, sc, SC_STATE_0, xb, x_off,
                          sc->_buf[SC_VEC_3], 0, &pr);
     } else if (is_first_cb && zero_x && plan->n_long > 0u) {
-        [enc setComputePipelineState:plan->cache->zero_f32];
+        [enc setComputePipelineState:lazy_cache_get(plan)->zero_f32];
         [enc setBuffer:sc->_buf[SC_VEC_3] offset:0 atIndex:0];
         [enc setBytes:&pr length:sizeof pr atIndex:1];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     }
 
-    [enc setComputePipelineState:plan->cache->pcg_init_res];
+    [enc setComputePipelineState:lazy_cache_get(plan)->pcg_init_res];
     [enc setBuffer:plan->row_ptr_buf offset:0 atIndex:0];
     [enc setBuffer:plan->col_idx_buf offset:0 atIndex:1];
     [enc setBuffer:plan->values_buf offset:0 atIndex:2];
@@ -2767,7 +2793,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
     [enc setBytes:&pr length:sizeof pr atIndex:9];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-    [enc setComputePipelineState:plan->cache->gmres_init_cycle];
+    [enc setComputePipelineState:lazy_cache_get(plan)->gmres_init_cycle];
     [enc setBuffer:sc->_buf[SC_VEC_0] offset:0 atIndex:0];
     [enc setBuffer:plan->m_inv_buf offset:0 atIndex:1];
     [enc setBuffer:plan->blk_inv_buf offset:0 atIndex:2];
@@ -2802,7 +2828,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
         // CGS Pass 1: dots -> reduce -> axpy + ||w_new||_2^2 -> SC_PART_2
-        [enc setComputePipelineState:plan->cache->gmres_cgs_dots];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_cgs_dots];
         [enc setBuffer:sc->_buf[SC_GMRES_V] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_1] offset:0 atIndex:1];
         [enc setBuffer:sc->_buf[SC_PART_0] offset:0 atIndex:2];
@@ -2813,7 +2839,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
 
         pr.pad0 = 0u; // store H[k, j]
         pr.pad1 = 0u;
-        [enc setComputePipelineState:plan->cache->gmres_reduce_h];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_reduce_h];
         [enc setBuffer:sc->_buf[SC_PART_0] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_ht atIndex:1];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_H atIndex:2];
@@ -2824,7 +2850,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
 
         pr.pad0 = 1u; // axpy + ||w_new||_2^2 -> SC_PART_2
         pr.pad1 = 0u;
-        [enc setComputePipelineState:plan->cache->gmres_cgs_axpy];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_cgs_axpy];
         [enc setBuffer:sc->_buf[SC_GMRES_V] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_ht atIndex:1];
         [enc setBuffer:sc->_buf[SC_VEC_1] offset:0 atIndex:2];
@@ -2834,7 +2860,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
         // DGKS conditional check: reorth = (||w_new||^2 < 0.25 * ||w_old||^2)
-        [enc setComputePipelineState:plan->cache->gmres_dgks_check];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_dgks_check];
         [enc setBuffer:sc->_buf[SC_PART_1] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_PART_2] offset:0 atIndex:1];
         [enc setBuffer:sc->_buf[SC_STATE_1] offset:0 atIndex:2];
@@ -2843,7 +2869,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
 
         // CGS Pass 2 (conditional DGKS reorthogonalization): skipped if reorth == 0
         pr.pad1 = 1u;
-        [enc setComputePipelineState:plan->cache->gmres_cgs_dots];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_cgs_dots];
         [enc setBuffer:sc->_buf[SC_GMRES_V] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_VEC_1] offset:0 atIndex:1];
         [enc setBuffer:sc->_buf[SC_PART_0] offset:0 atIndex:2];
@@ -2854,7 +2880,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
 
         pr.pad0 = 1u; // add into H[k, j]
         pr.pad1 = 1u;
-        [enc setComputePipelineState:plan->cache->gmres_reduce_h];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_reduce_h];
         [enc setBuffer:sc->_buf[SC_PART_0] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_ht atIndex:1];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_H atIndex:2];
@@ -2865,7 +2891,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
 
         pr.pad0 = 1u; // axpy + ||w_new2||_2^2 -> SC_PART_1
         pr.pad1 = 1u;
-        [enc setComputePipelineState:plan->cache->gmres_cgs_axpy];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_cgs_axpy];
         [enc setBuffer:sc->_buf[SC_GMRES_V] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_ht atIndex:1];
         [enc setBuffer:sc->_buf[SC_VEC_1] offset:0 atIndex:2];
@@ -2876,7 +2902,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
 
         // Givens rotation + convergence check + optional back-sub
         pr.pad1 = 0u;
-        [enc setComputePipelineState:plan->cache->gmres_givens];
+        [enc setComputePipelineState:lazy_cache_get(plan)->gmres_givens];
         [enc setBuffer:sc->_buf[SC_PART_1] offset:0 atIndex:0];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_H atIndex:1];
         [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_cs atIndex:2];
@@ -2888,7 +2914,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:tg];
 
         if (j + 1u < m) {
-            [enc setComputePipelineState:plan->cache->gmres_norm_next];
+            [enc setComputePipelineState:lazy_cache_get(plan)->gmres_norm_next];
             [enc setBuffer:sc->_buf[SC_VEC_1] offset:0 atIndex:0];
             [enc setBuffer:plan->m_inv_buf offset:0 atIndex:1];
             [enc setBuffer:plan->blk_inv_buf offset:0 atIndex:2];
@@ -2901,7 +2927,7 @@ static void encode_gmres_cycle(const bm_gpu_solver *plan,
     }
 
     // End-of-cycle update x += M_inv * (V * y), copying state back to SC_STATE_0.
-    [enc setComputePipelineState:plan->cache->gmres_update_x];
+    [enc setComputePipelineState:lazy_cache_get(plan)->gmres_update_x];
     [enc setBuffer:sc->_buf[SC_GMRES_V] offset:0 atIndex:0];
     [enc setBuffer:sc->_buf[SC_GMRES_META] offset:off_y atIndex:1];
     [enc setBuffer:plan->m_inv_buf offset:0 atIndex:2];
@@ -2970,10 +2996,6 @@ bm_status bm_gpu_solver_create(void *device, void *queue, bm_solver_mode mode,
         return BM_ERR_METAL;
     }
 
-    solver_gpu_cache *cache = get_solver_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
 
     // Build paired CPU plan (also validates finiteness, expands symmetric CSR,
     // and builds exact Jacobi / Block-Jacobi preconditioner once).
@@ -3039,7 +3061,6 @@ bm_status bm_gpu_solver_create(void *device, void *queue, bm_solver_mode mode,
     plan->cpu_plan = cpu_plan;
     plan->dev = dev;
     plan->queue = q;
-    plan->cache = cache;
     plan->event = [dev newSharedEvent];
     plan->dummy_buf =
         [dev newBufferWithLength:64u options:MTLResourceStorageModePrivate];
@@ -3181,6 +3202,15 @@ bm_status bm_gpu_solver_create(void *device, void *queue, bm_solver_mode mode,
         plan->long_chunks_buf = plan->dummy_buf;
     }
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SOLVER_CPU && mode != BM_SOLVER_AUTO &&
+        lazy_cache_build(plan, message, message_size) == NULL) {
+        bm_gpu_solver_free(plan);
+        return BM_ERR_METAL;
+    }
     *out = plan;
     return BM_OK;
 }

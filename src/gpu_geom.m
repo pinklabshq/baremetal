@@ -1819,6 +1819,32 @@ struct bm_gpu_geom {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_geom_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static geom_gpu_cache *lazy_cache_build(bm_gpu_geom *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    geom_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_geom_build_lock);
+    if (c->cache == NULL) {
+        geom_gpu_cache *built = get_geom_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    geom_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_geom_build_lock);
+    return out;
+}
+
+static geom_gpu_cache *lazy_cache_get(const bm_gpu_geom *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_geom *)ctx_in, NULL, 0u);
+}
+
 struct bm_gpu_geom_bvh {
     id<MTLDevice> dev;
     bm_geom_bvh_desc desc;
@@ -2102,10 +2128,6 @@ bm_status bm_gpu_geom_create(void *device, void *queue, bm_geom_mode mode,
         }
     }
 
-    geom_gpu_cache *cache = get_geom_gpu_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
 
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     if (ev == nil) {
@@ -2130,12 +2152,20 @@ bm_status bm_gpu_geom_create(void *device, void *queue, bm_geom_mode mode,
     ctx->queue = q;
     ctx->event = ev;
     ctx->signal = 0ull;
-    ctx->cache = cache;
     ctx->sync_scratch = sync_sc;
     ctx->encode_pool = pool;
     ctx->user_split_frac = 0.0f;
     pthread_mutex_init(&ctx->lock, NULL);
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GEOM_CPU && mode != BM_GEOM_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_geom_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -2189,6 +2219,7 @@ static bm_status encode_gpu_bvh_build(bm_gpu_geom *ctx,
                                       id<MTLBuffer> idx_buf, size_t idx_off,
                                       BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t n = bvh->n_prims;
     const uint32_t n_nodes = bvh->n_nodes;
     const uint32_t ntg_bounds =
@@ -2245,7 +2276,7 @@ static bm_status encode_gpu_bvh_build(bm_gpu_geom *ctx,
         return BM_ERR_METAL;
     }
 
-    geom_gpu_cache *ca = ctx->cache;
+    geom_gpu_cache *ca = lazy_cache_get(ctx);
 
     // 1. Scene centroid bounds + finite/index validation.
     if (ca->bvh_bounds_part.maxTotalThreadsPerThreadgroup < 256u) {
@@ -2386,6 +2417,7 @@ static bm_status encode_gpu_bvh_refit(bm_gpu_geom *ctx,
                                       id<MTLBuffer> idx_buf, size_t idx_off,
                                       BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t n = bvh->n_prims;
     const uint32_t n_nodes = bvh->n_nodes;
     if (!ensure_g_priv(sc, ctx->dev, GSC_PRIV_VISIT,
@@ -2421,7 +2453,7 @@ static bm_status encode_gpu_bvh_refit(bm_gpu_geom *ctx,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    geom_gpu_cache *ca = ctx->cache;
+    geom_gpu_cache *ca = lazy_cache_get(ctx);
 
     if (n_nodes > 0u) {
         [enc setComputePipelineState:ca->bvh_zero_visit];
@@ -2944,6 +2976,7 @@ static bm_status encode_raycast_slice(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
                                       id<MTLBuffer> hits_buf, size_t hits_off,
                                       uint32_t flags, BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (r_count == 0u) {
         return BM_OK;
     }
@@ -2963,7 +2996,7 @@ static bm_status encode_raycast_slice(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->raycast_f32;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->raycast_f32;
     const uint32_t tg = clamp_tg(pso, 64u);
     const uint32_t ntg = (r_count + tg - 1u) / tg;
     [enc setComputePipelineState:pso];
@@ -2985,6 +3018,7 @@ static bm_status encode_anyhit_slice(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
                                      id<MTLBuffer> mask_buf, size_t mask_off,
                                      uint32_t flags, BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (r_count == 0u) {
         return BM_OK;
     }
@@ -3004,7 +3038,7 @@ static bm_status encode_anyhit_slice(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->anyhit_f32;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->anyhit_f32;
     const uint32_t tg = clamp_tg(pso, 64u);
     const uint32_t ntg = (r_count + tg - 1u) / tg;
     [enc setComputePipelineState:pso];
@@ -3025,6 +3059,7 @@ static bm_status encode_point_nn_slice(
     bm_geom_prim_kind q_kind, id<MTLBuffer> idx_buf, size_t idx_off,
     id<MTLBuffer> dist_buf, size_t dist_off, BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (q_count == 0u) {
         return BM_OK;
     }
@@ -3050,7 +3085,7 @@ static bm_status encode_point_nn_slice(
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->point_nn_f32;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->point_nn_f32;
     const uint32_t tg = clamp_tg(pso, 64u);
     const uint32_t ntg = (q_count + tg - 1u) / tg;
     [enc setComputePipelineState:pso];
@@ -3074,6 +3109,7 @@ static bm_status encode_radius_slice(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
                                      id<MTLBuffer> cnt_buf, size_t cnt_off,
                                      BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (q_count == 0u) {
         return BM_OK;
     }
@@ -3100,7 +3136,7 @@ static bm_status encode_radius_slice(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->radius_count_f32;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->radius_count_f32;
     const uint32_t tg = clamp_tg(pso, 64u);
     const uint32_t ntg = (q_count + tg - 1u) / tg;
     [enc setComputePipelineState:pso];
@@ -4076,6 +4112,7 @@ static bm_status encode_icp_accum(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
                                   int use_max_dist, uint32_t ntg,
                                   BmGeomScratch *sc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (!ensure_g_priv(sc, ctx->dev, GSC_PRIV_DUMMY_OUT, 64u) ||
         !ensure_g_shared(sc, ctx->dev, GSC_SH_ICP,
                          (size_t)ntg * sizeof(gpu_icp_part_m))) {
@@ -4104,7 +4141,7 @@ static bm_status encode_icp_accum(bm_gpu_geom *ctx, id<MTLCommandBuffer> cb,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->icp_accum_f32;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->icp_accum_f32;
     if (pso.maxTotalThreadsPerThreadgroup < 64u) {
         [enc endEncoding];
         return BM_ERR_UNSUPPORTED;
@@ -4253,7 +4290,7 @@ static bm_status gpu_icp_run(bm_gpu_geom *ctx,
             return BM_ERR_METAL;
         }
         uint32_t f4 = src_is_f4 ? 1u : 0u;
-        [e0 setComputePipelineState:ctx->cache->icp_shift_p0];
+        [e0 setComputePipelineState:lazy_cache_get(ctx)->icp_shift_p0];
         [e0 setBuffer:src_buf offset:0 atIndex:0];
         [e0 setBuffer:ctx->sync_scratch->_shared[GSC_SH_META]
                offset:0

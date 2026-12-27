@@ -4492,6 +4492,32 @@ struct bm_gpu_ts {
     uint32_t next_evict[TOP_COUNT];
 };
 
+static pthread_mutex_t g_ts_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ts_gpu_cache *lazy_cache_build(bm_gpu_ts *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ts_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_ts_build_lock);
+    if (c->cache == NULL) {
+        ts_gpu_cache *built = get_ts_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ts_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ts_build_lock);
+    return out;
+}
+
+static ts_gpu_cache *lazy_cache_get(const bm_gpu_ts *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_ts *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t ts_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                     uint64_t c, uint64_t d)
 {
@@ -4711,8 +4737,6 @@ bm_status bm_gpu_ts_create(void *device, void *queue, bm_ts_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        ts_gpu_cache *cache = get_ts_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmTsScratchPool *pool = [[BmTsScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -4725,11 +4749,19 @@ bm_status bm_gpu_ts_create(void *device, void *queue, bm_ts_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TS_CPU && mode != BM_TS_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_ts_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -4896,6 +4928,7 @@ static bm_status encode_mp_internal(
     const bm_ts_mp_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_mp_params_check(params);
     if (st != BM_OK) return st;
@@ -4952,7 +4985,7 @@ static bm_status encode_mp_internal(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 2u)) return BM_ERR_ARG;
 
-    const ts_gpu_cache *c = ctx->cache;
+    const ts_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TS_TG) || !pso_fits(c, K_FILL_U64, TS_TG) ||
         !pso_fits(c, K_MP_SCALE, TS_TG) || !pso_fits(c, K_MP_PRECOMPUTE, TS_TG) ||
         !pso_fits_sg32(c, K_MP_SCAMP_SELF, 128u) ||
@@ -5147,6 +5180,7 @@ static bm_status encode_pelt_internal(
     const bm_ts_pelt_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_pelt_params_check(params);
     if (st != BM_OK) return st;
@@ -5179,7 +5213,7 @@ static bm_status encode_pelt_internal(
     ts_mtl_range ins[1] = {{s_b, series.off, s_len}};
     if (check_mtl_overlaps(outs, 4u, ins, 1u)) return BM_ERR_ARG;
 
-    const ts_gpu_cache *c = ctx->cache;
+    const ts_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TS_TG) || !pso_fits(c, K_PELT_PREFIX, TS_TG) ||
         !pso_fits_sg32(c, K_PELT_SOLVE, 32u) || !pso_fits(c, K_PELT_SUMMARY, TS_TG)) {
         return BM_ERR_METAL;
@@ -5287,6 +5321,7 @@ static bm_status encode_ls_internal(
     bm_ts_buf summary, const bm_ts_ls_params *params, uint32_t b_start,
     uint32_t b_end, int want_summary, BmTsScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_ls_params_check(params);
     if (st != BM_OK) return st;
@@ -5335,7 +5370,7 @@ static bm_status encode_ls_internal(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 4u)) return BM_ERR_ARG;
 
-    const ts_gpu_cache *c = ctx->cache;
+    const ts_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TS_TG) || !pso_fits(c, K_LS_CHECK_FREQS, TS_TG) ||
         !pso_fits(c, K_LS_PREP, TS_TG) || !pso_fits(c, K_LS_DIRECT, TS_TG) ||
         !pso_fits(c, K_LS_FFT_EXTIRP, 1u) || !pso_fits(c, K_FFT_BITREV, TS_TG) ||
@@ -5594,6 +5629,7 @@ static bm_status encode_dmd_internal(
     bm_ts_buf recon_out, bm_ts_buf summary, const bm_ts_dmd_params *params,
     uint32_t b_start, uint32_t b_end, int want_summary, BmTsScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_dmd_params_check(params);
     if (st != BM_OK) return st;
@@ -5646,7 +5682,7 @@ static bm_status encode_dmd_internal(
     ts_mtl_range ins[1] = {{s_b, snapshots.off, in_len}};
     if (check_mtl_overlaps(outs, 8u, ins, 1u)) return BM_ERR_ARG;
 
-    const ts_gpu_cache *c = ctx->cache;
+    const ts_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TS_TG) || !pso_fits(c, K_DMD_PREP_QR, 128u) ||
         !pso_fits(c, K_DMD_SVD_ATIL, 128u) || !pso_fits(c, K_DMD_SCHUR_FC, 64u) ||
         !pso_fits(c, K_DMD_SUMMARY, TS_TG)) {
@@ -5824,6 +5860,7 @@ static bm_status encode_ets_internal(
     const bm_ts_ets_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_ets_params_check(params);
     if (st != BM_OK) return st;
@@ -5878,7 +5915,7 @@ static bm_status encode_ets_internal(
     };
     if (check_mtl_overlaps(outs, 8u, ins, 2u)) return BM_ERR_ARG;
 
-    const ts_gpu_cache *c = ctx->cache;
+    const ts_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TS_TG) || !pso_fits(c, K_ETS_SOLVE, 128u) ||
         !pso_fits(c, K_ETS_SUMMARY, TS_TG)) {
         return BM_ERR_METAL;
@@ -5990,6 +6027,7 @@ static bm_status encode_acf_stl_internal(
     const bm_ts_acf_stl_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_acf_stl_params_check(params);
     if (st != BM_OK) return st;
@@ -6039,7 +6077,7 @@ static bm_status encode_acf_stl_internal(
     };
     if (check_mtl_overlaps(outs, 7u, ins, 2u)) return BM_ERR_ARG;
 
-    const ts_gpu_cache *c = ctx->cache;
+    const ts_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TS_TG) || !pso_fits(c, K_ACF_CCF_PACF, TS_TG) ||
         !pso_fits(c, K_CCF_ONLY, TS_TG) || !pso_fits(c, K_STL_SOLVE, TS_TG) ||
         !pso_fits(c, K_ACF_STL_SUMMARY, TS_TG)) {

@@ -3283,6 +3283,32 @@ struct bm_gpu_optics {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_optics_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static optics_gpu_cache *lazy_cache_build(bm_gpu_optics *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    optics_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_optics_build_lock);
+    if (c->cache == NULL) {
+        optics_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    optics_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_optics_build_lock);
+    return out;
+}
+
+static optics_gpu_cache *lazy_cache_get(const bm_gpu_optics *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_optics *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_optics *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + OPTICS_GPU_SPIN_TIMEOUT_NS;
@@ -3504,8 +3530,6 @@ bm_status bm_gpu_optics_create(void *device, void *queue, bm_optics_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        optics_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmOpticsScratch *sync_sc = [[BmOpticsScratch alloc] init];
         BmOpticsScratchPool *pool = [[BmOpticsScratchPool alloc] init];
@@ -3523,10 +3547,18 @@ bm_status bm_gpu_optics_create(void *device, void *queue, bm_optics_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_OPTICS_CPU && mode != BM_OPTICS_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_optics_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4424,6 +4456,7 @@ bm_status bm_gpu_optics_propagate_f32_encode(
     void *u_out_buf, size_t u_out_off, void *summary_buf, size_t summary_off,
     const bm_optics_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_optics_propagate_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4457,7 +4490,7 @@ bm_status bm_gpu_optics_propagate_f32_encode(
         BmOpticsScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
 
-        st = encode_propagate_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_propagate_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                                     desc->batch, u_in, u_in_off, lam,
                                     lambdas_off, u_out, u_out_off, sum,
                                     summary_off, sum != nil ? 1 : 0, 1);
@@ -4478,6 +4511,7 @@ bm_status bm_gpu_optics_phase_retrieve_f32_encode(
     void *residuals_out_buf, size_t residuals_out_off, void *summary_buf,
     size_t summary_off, const bm_optics_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_optics_phase_retrieve_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4520,7 +4554,7 @@ bm_status bm_gpu_optics_phase_retrieve_f32_encode(
         BmOpticsScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
 
-        st = encode_pr_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_pr_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                              desc->batch, u_init, u_init_off, t_amp,
                              target_amp_off, o_con, object_constraint_off,
                              u_out, u_out_off, res, residuals_out_off, sum,
@@ -4543,6 +4577,7 @@ bm_status bm_gpu_optics_epie_f32_encode(
     void *residuals_out_buf, size_t residuals_out_off, void *summary_buf,
     size_t summary_off, const bm_optics_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_optics_epie_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4592,7 +4627,7 @@ bm_status bm_gpu_optics_epie_f32_encode(
         BmOpticsScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
 
-        st = encode_epie_cb(ctx->cache, ctx->dev, mcb, sc, desc, diff,
+        st = encode_epie_cb(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, diff,
                             diff_intensity_off, pos, pos_xy_off, oi,
                             obj_init_off, pi, probe_init_off, oo, obj_out_off,
                             po, probe_out_off, res, residuals_out_off, sum,
@@ -4613,6 +4648,7 @@ bm_status bm_gpu_optics_raytrace_f32_encode(
     void *status_out_buf, size_t status_out_off, void *summary_buf,
     size_t summary_off, const bm_optics_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_optics_raytrace_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4651,7 +4687,7 @@ bm_status bm_gpu_optics_raytrace_f32_encode(
         BmOpticsScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
 
-        st = encode_raytrace_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_raytrace_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                                    desc->n_rays, 0, 0, 0.0, surfs,
                                    surfaces_off, rin, rays_in_off, rout,
                                    rays_out_off, sout, status_out_off, sum,
@@ -4674,6 +4710,7 @@ bm_status bm_gpu_optics_zernike_psf_f32_encode(
     void *mtf_out_buf, size_t mtf_out_off, void *summary_buf,
     size_t summary_off, const bm_optics_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_optics_zernike_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4736,7 +4773,7 @@ bm_status bm_gpu_optics_zernike_psf_f32_encode(
         BmOpticsScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
 
-        st = encode_zernike_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_zernike_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                                   desc->batch, ci, coeffs_in_off, wi,
                                   wavefront_in_off, pa, pupil_amp_off, co,
                                   coeffs_out_off, wo, wavefront_out_off, psf,
@@ -4850,7 +4887,7 @@ bm_status bm_gpu_optics_propagate_f32(bm_gpu_optics *ctx,
                 return BM_ERR_METAL;
             }
             st = encode_propagate_range(
-                ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc, 0u, split,
+                lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc, 0u, split,
                 u_in, 0u, lam, 0u, u_out, 0u, nil, 0u, info != NULL ? 1 : 0, 0);
             if (st != BM_OK) {
                 pthread_mutex_unlock(&ctx->lock);
@@ -4945,7 +4982,7 @@ bm_status bm_gpu_optics_propagate_f32(bm_gpu_optics *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_propagate_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_propagate_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                     desc, 0u, desc->batch, u_in, 0u, lam, 0u,
                                     u_out, 0u, nil, 0u, info != NULL ? 1 : 0,
                                     0);
@@ -5105,7 +5142,7 @@ bm_status bm_gpu_optics_phase_retrieve_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            st = encode_pr_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+            st = encode_pr_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                  desc, 0u, split, u_init, 0u, t_amp, 0u, o_con,
                                  0u, u_out, 0u, res, 0u, nil, 0u,
                                  info != NULL ? 1 : 0, 0);
@@ -5200,7 +5237,7 @@ bm_status bm_gpu_optics_phase_retrieve_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_pr_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc,
+        st = encode_pr_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc,
                              0u, desc->batch, u_init, 0u, t_amp, 0u, o_con, 0u,
                              u_out, 0u, res, 0u, nil, 0u, info != NULL ? 1 : 0,
                              0);
@@ -5317,7 +5354,7 @@ bm_status bm_gpu_optics_epie_f32(bm_gpu_optics *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_epie_cb(ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc,
+        st = encode_epie_cb(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc,
                             diff, 0u, pos, 0u, oi, 0u, pi, 0u, oo, 0u, po, 0u,
                             res, 0u, nil, 0u, info != NULL ? 1 : 0, 0);
         if (st != BM_OK) {
@@ -5493,7 +5530,7 @@ bm_status bm_gpu_optics_raytrace_f32(bm_gpu_optics *ctx,
                 return BM_ERR_METAL;
             }
             st = encode_raytrace_range(
-                ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc, 0u, split, 1,
+                lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc, 0u, split, 1,
                 has_ref_opl, ref_opl, surfs, 0u, rin, 0u, rout, 0u, sout, 0u,
                 nil, 0u, info != NULL ? 1 : 0, 0);
             if (st != BM_OK) {
@@ -5622,7 +5659,7 @@ bm_status bm_gpu_optics_raytrace_f32(bm_gpu_optics *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_raytrace_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_raytrace_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                    desc, 0u, desc->n_rays, 0, 0, 0.0, surfs,
                                    0u, rin, 0u, rout, 0u, sout, 0u, nil, 0u,
                                    info != NULL ? 1 : 0, 0);
@@ -5820,7 +5857,7 @@ bm_status bm_gpu_optics_zernike_psf_f32(
                 return BM_ERR_METAL;
             }
             st = encode_zernike_range(
-                ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc, 0u, split,
+                lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc, 0u, split,
                 ci, 0u, wi, 0u, pa, 0u, co, 0u, wo, 0u, psf, 0u, mtf, 0u, nil,
                 0u, info != NULL ? 1 : 0, 0);
             if (st != BM_OK) {
@@ -5918,7 +5955,7 @@ bm_status bm_gpu_optics_zernike_psf_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_zernike_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_zernike_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                   desc, 0u, desc->batch, ci, 0u, wi, 0u, pa, 0u,
                                   co, 0u, wo, 0u, psf, 0u, mtf, 0u, nil, 0u,
                                   info != NULL ? 1 : 0, 0);

@@ -2567,6 +2567,32 @@ struct bm_gpu_comm {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_comm_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static comm_gpu_cache *lazy_cache_build(bm_gpu_comm *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    comm_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_comm_build_lock);
+    if (c->cache == NULL) {
+        comm_gpu_cache *built = get_comm_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    comm_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_comm_build_lock);
+    return out;
+}
+
+static comm_gpu_cache *lazy_cache_get(const bm_gpu_comm *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_comm *)ctx_in, NULL, 0u);
+}
+
 struct bm_gpu_comm_ldpc_graph {
     id<MTLDevice> dev;
     bm_comm_ldpc_graph host;
@@ -2816,8 +2842,6 @@ bm_status bm_gpu_comm_create(void *device, void *queue, bm_comm_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        comm_gpu_cache *cache = get_comm_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmCommScratch *sync_sc = [[BmCommScratch alloc] init];
         BmCommScratchPool *pool = [[BmCommScratchPool alloc] init];
@@ -2836,11 +2860,19 @@ bm_status bm_gpu_comm_create(void *device, void *queue, bm_comm_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_COMM_CPU && mode != BM_COMM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_comm_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3029,7 +3061,8 @@ static bm_status encode_ofdm_rx_core(
     id<MTLBuffer> cnt_out_buf, size_t cnt_out_off,
     const bm_comm_ofdm_params *params, uint32_t s_start, uint32_t s_count)
 {
-    comm_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    comm_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t n_fft = params->n_fft;
     const int use_r16 = (n_fft >= 2048u);
     const uint32_t tg_sz = use_r16 ? (n_fft >> 4u) : (n_fft >> 2u);
@@ -3136,7 +3169,8 @@ static bm_status encode_qam_demap_core(
     size_t sum_off, id<MTLBuffer> cnt_out_buf, size_t cnt_out_off,
     const bm_comm_qam_params *params, uint32_t s_start, uint32_t s_count)
 {
-    comm_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    comm_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t tg_sz = 256u;
     if (!check_tg_fit(c->qam_demap, tg_sz)) return BM_ERR_UNSUPPORTED;
     if (!ensure_priv(sc, eng->dev, COMM_SC_PRIV_ERR, 64u) ||
@@ -3189,7 +3223,8 @@ static bm_status encode_mimo_detect_core(
     size_t sum_off, id<MTLBuffer> cnt_out_buf, size_t cnt_out_off,
     const bm_comm_mimo_params *params, uint32_t s_start, uint32_t s_count)
 {
-    comm_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    comm_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t nr = params->n_rx, nt = params->n_tx;
     id<MTLComputePipelineState> pso = nil;
     uint32_t tg_sz = 128u;
@@ -3286,7 +3321,8 @@ static bm_status encode_ldpc_decode_core(
     size_t sum_off, id<MTLBuffer> cnt_out_buf, size_t cnt_out_off,
     const bm_comm_ldpc_params *params, uint32_t b_start, uint32_t b_count)
 {
-    comm_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    comm_gpu_cache *c = lazy_cache_get(eng);
     const bm_comm_ldpc_graph *g = &gg->host;
     const uint32_t mb = g->n_bg_rows, nb = g->n_bg_cols, z = g->lifting_z;
     const uint32_t ne = g->n_edges;
@@ -3402,7 +3438,8 @@ static bm_status encode_polar_decode_core(
     size_t sum_off, id<MTLBuffer> cnt_out_buf, size_t cnt_out_off,
     const bm_comm_polar_params *params, uint32_t b_start, uint32_t b_count)
 {
-    comm_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    comm_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t N = params->n_bits;
     const uint32_t L = params->list_size;
     uint32_t n_log = 0u;

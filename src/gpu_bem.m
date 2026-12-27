@@ -3311,6 +3311,32 @@ struct bm_gpu_bem {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_bem_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static bem_gpu_cache *lazy_cache_build(bm_gpu_bem *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    bem_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_bem_build_lock);
+    if (c->cache == NULL) {
+        bem_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    bem_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_bem_build_lock);
+    return out;
+}
+
+static bem_gpu_cache *lazy_cache_get(const bm_gpu_bem *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_bem *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_bem *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + BEM_GPU_SPIN_TIMEOUT_NS;
@@ -3536,8 +3562,6 @@ bm_status bm_gpu_bem_create(void *device, void *queue, bm_bem_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        bem_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         bm_gpu_bem *eng = (bm_gpu_bem *)calloc(1u, sizeof *eng);
         if (eng == NULL) {
             set_msg(message, message_size, "out of memory for bm_gpu_bem");
@@ -3547,7 +3571,6 @@ bm_status bm_gpu_bem_create(void *device, void *queue, bm_bem_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = [[BmBemScratch alloc] init];
         eng->encode_pool = [[BmBemScratchPool alloc] init];
         if (eng->sync_scratch == nil || eng->encode_pool == nil) {
@@ -3561,6 +3584,15 @@ bm_status bm_gpu_bem_create(void *device, void *queue, bm_bem_mode mode,
             return BM_ERR_MEMORY;
         }
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_BEM_CPU && mode != BM_BEM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_bem_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3911,7 +3943,7 @@ static bm_status enc_assemble_impl(bm_gpu_bem *eng, id<MTLCommandBuffer> cb,
                                    const bm_bem_assemble_params *p, uint32_t r0,
                                    uint32_t count, int want_stats)
 {
-    const bem_gpu_cache *c = eng->cache;
+    const bem_gpu_cache *c = lazy_cache_get(eng);
     if (!check_all_psos(c)) return BM_ERR_UNSUPPORTED;
     const uint32_t n = p->n_panels;
     const int helm = p->kernel == BM_BEM_HELMHOLTZ;
@@ -3974,7 +4006,7 @@ static bm_status enc_matvec_impl(bm_gpu_bem *eng, id<MTLCommandBuffer> cb,
                                  const bm_bem_matvec_params *p, uint32_t r0,
                                  uint32_t count, int want_stats)
 {
-    const bem_gpu_cache *c = eng->cache;
+    const bem_gpu_cache *c = lazy_cache_get(eng);
     if (!check_all_psos(c)) return BM_ERR_UNSUPPORTED;
     const uint32_t n = p->n_panels;
     const int helm = p->kernel == BM_BEM_HELMHOLTZ;
@@ -4015,7 +4047,7 @@ static bm_status enc_eval_impl(bm_gpu_bem *eng, id<MTLCommandBuffer> cb,
                                const bm_bem_eval_params *p, uint32_t t0,
                                uint32_t count, int want_stats)
 {
-    const bem_gpu_cache *c = eng->cache;
+    const bem_gpu_cache *c = lazy_cache_get(eng);
     if (!check_all_psos(c)) return BM_ERR_UNSUPPORTED;
     const uint32_t n = p->n_panels;
     const int helm = p->kernel == BM_BEM_HELMHOLTZ;
@@ -4185,7 +4217,7 @@ static bm_status enc_fmm_impl(bm_gpu_bem *eng, id<MTLCommandBuffer> cb,
                               id<MTLBuffer> sum_b, size_t sum_off,
                               const bm_bem_fmm_params *p, int want_stats)
 {
-    const bem_gpu_cache *c = eng->cache;
+    const bem_gpu_cache *c = lazy_cache_get(eng);
     if (!check_all_psos(c)) return BM_ERR_UNSUPPORTED;
     const bem_fmm_shape s = fmm_shape(p);
     const int helm = p->kernel == BM_BEM_HELMHOLTZ;
@@ -4315,7 +4347,7 @@ static bm_status enc_fmm_groups_impl(bm_gpu_bem *eng, id<MTLCommandBuffer> cb,
                                      const bm_bem_fmm_params *p,
                                      uint32_t g_count)
 {
-    const bem_gpu_cache *c = eng->cache;
+    const bem_gpu_cache *c = lazy_cache_get(eng);
     if (!check_all_psos(c)) return BM_ERR_UNSUPPORTED;
     const bem_fmm_shape s = fmm_shape(p);
     const int helm = p->kernel == BM_BEM_HELMHOLTZ;
@@ -4384,7 +4416,7 @@ static bm_status enc_solve_impl(bm_gpu_bem *eng, id<MTLCommandBuffer> cb,
                                 id<MTLBuffer> sum_b, size_t sum_off,
                                 const bm_bem_solve_params *p, int want_stats)
 {
-    const bem_gpu_cache *c = eng->cache;
+    const bem_gpu_cache *c = lazy_cache_get(eng);
     if (!check_all_psos(c)) return BM_ERR_UNSUPPORTED;
     const uint32_t n = p->n_panels;
     const int helm = p->kernel == BM_BEM_HELMHOLTZ;

@@ -4468,6 +4468,32 @@ struct bm_gpu_nufft {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_nufft_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static nufft_gpu_cache *lazy_cache_build(bm_gpu_nufft *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    nufft_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_nufft_build_lock);
+    if (c->cache == NULL) {
+        nufft_gpu_cache *built = get_nufft_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    nufft_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_nufft_build_lock);
+    return out;
+}
+
+static nufft_gpu_cache *lazy_cache_get(const bm_gpu_nufft *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_nufft *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_nufft *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + NUFFT_GPU_SPIN_TIMEOUT_NS;
@@ -4754,8 +4780,6 @@ bm_status bm_gpu_nufft_create(void *device, void *queue, bm_nufft_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        nufft_gpu_cache *cache = get_nufft_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmNufftScratch *sync_sc = [[BmNufftScratch alloc] init];
         BmNufftScratchPool *pool = [[BmNufftScratchPool alloc] init];
@@ -4774,11 +4798,19 @@ bm_status bm_gpu_nufft_create(void *device, void *queue, bm_nufft_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_NUFFT_CPU && mode != BM_NUFFT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_nufft_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4838,6 +4870,7 @@ static bm_status gpu_type12_encode_common(
     uint32_t ny, uint32_t nz, uint32_t batch, bm_nufft_sign isign,
     bm_nufft_buf out_b, const bm_nufft_params *params, bm_nufft_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || x.buf == NULL ||
         (dim >= 2u && y.buf == NULL) || (dim >= 3u && z.buf == NULL) ||
         in_b.buf == NULL || out_b.buf == NULL || m == 0u || nx == 0u ||
@@ -4920,9 +4953,9 @@ static bm_status gpu_type12_encode_common(
         }
 
         // Pre-allocate ALL cached deconv buffers & scratch BEFORE encoder!
-        id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nx, nfx, w, fft_order);
-        id<MTLBuffer> ipy = dim >= 2u ? get_deconv_buf(ctx->cache, ctx->dev, ny, nfy, w, fft_order) : nil;
-        id<MTLBuffer> ipz = dim >= 3u ? get_deconv_buf(ctx->cache, ctx->dev, nz, nfz, w, fft_order) : nil;
+        id<MTLBuffer> ipx = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nx, nfx, w, fft_order);
+        id<MTLBuffer> ipy = dim >= 2u ? get_deconv_buf(lazy_cache_get(ctx), ctx->dev, ny, nfy, w, fft_order) : nil;
+        id<MTLBuffer> ipz = dim >= 3u ? get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nz, nfz, w, fft_order) : nil;
         if (ipx == nil || (dim >= 2u && ipy == nil) || (dim >= 3u && ipz == nil)) {
             return BM_ERR_METAL;
         }
@@ -4943,19 +4976,19 @@ static bm_status gpu_type12_encode_common(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[NS_STAT], 0u, 1u);
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[NS_STAT], 0u, 1u);
         if (!is_type2) {
-            enc_type1_core(enc, ctx->cache, sc, dim, xb, x.off, yb, y.off, zb,
+            enc_type1_core(enc, lazy_cache_get(ctx), sc, dim, xb, x.off, yb, y.off, zb,
                            z.off, ib, in_b.off, ob, out_b.off, ipx, ipy, ipz, m,
                            nx, ny, nz, nfx, nfy, nfz, w, batch, inv, fft_order,
                            pbc);
         } else {
-            enc_type2_core(enc, ctx->cache, sc, dim, xb, x.off, yb, y.off, zb,
+            enc_type2_core(enc, lazy_cache_get(ctx), sc, dim, xb, x.off, yb, y.off, zb,
                            z.off, ib, in_b.off, ob, out_b.off, ipx, ipy, ipz, m,
                            m, nx, ny, nz, nfx, nfy, nfz, w, batch, inv,
                            fft_order, pbc, nil);
         }
-        enc_write_summary(enc, ctx->cache, sc, ob, out_b.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc, ob, out_b.off,
                           (uint32_t)(out_bytes / 8u), sb, summary.off, batch,
                           nfx, nfy, nfz, 0);
         [enc endEncoding];
@@ -5056,6 +5089,7 @@ static bm_status gpu_type3_encode_common(
     uint32_t batch, bm_nufft_sign isign, bm_nufft_buf f_out,
     const bm_nufft_params *params, bm_nufft_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || x.buf == NULL ||
         (dim >= 2u && y.buf == NULL) || c_in.buf == NULL || sx.buf == NULL ||
         (dim >= 2u && sy.buf == NULL) || f_out.buf == NULL || m == 0u ||
@@ -5165,9 +5199,9 @@ static bm_status gpu_type3_encode_common(
             }
             if (all_ok) nfy = my_nf;
         }
-        id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nfx >> 1, nfx, w, 0);
+        id<MTLBuffer> ipx = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nfx >> 1, nfx, w, 0);
         id<MTLBuffer> ipy =
-            dim >= 2u ? get_deconv_buf(ctx->cache, ctx->dev, nfy >> 1, nfy, w, 0) : nil;
+            dim >= 2u ? get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nfy >> 1, nfy, w, 0) : nil;
         if (ipx == nil || (dim >= 2u && ipy == nil)) return BM_ERR_METAL;
 
         nufft_need nd;
@@ -5183,11 +5217,11 @@ static bm_status gpu_type3_encode_common(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[NS_STAT], 0u, 1u);
-        enc_type3_core(enc, ctx->cache, sc, dim, xb, x.off, yb, y.off, cb_,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[NS_STAT], 0u, 1u);
+        enc_type3_core(enc, lazy_cache_get(ctx), sc, dim, xb, x.off, yb, y.off, cb_,
                        c_in.off, sxb, sx.off, syb, sy.off, fb, f_out.off, ipx,
                        ipy, m, k, nfx, nfy, w, batch, isign, pbc);
-        enc_write_summary(enc, ctx->cache, sc, fb, f_out.off, batch * k, sb,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc, fb, f_out.off, batch * k, sb,
                           summary.off, batch, nfx, nfy, 1u, 0);
         [enc endEncoding];
         sc.doneSig++;
@@ -5233,6 +5267,7 @@ bm_status bm_gpu_nufft_czt_c32_encode(bm_gpu_nufft *ctx, void *cb,
                                       const bm_nufft_params *params,
                                       bm_nufft_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || x_in.buf == NULL || y_out.buf == NULL ||
         n_in == 0u || n_out == 0u || batch == 0u) {
         return BM_ERR_ARG;
@@ -5268,7 +5303,7 @@ bm_status bm_gpu_nufft_czt_c32_encode(bm_gpu_nufft *ctx, void *cb,
             return BM_ERR_ARG;
         }
         BmNufftCztEntry *cz = nil;
-        bm_status cst = get_czt_entry(ctx->cache, ctx->dev, n_in, n_out, L,
+        bm_status cst = get_czt_entry(lazy_cache_get(ctx), ctx->dev, n_in, n_out, L,
                                       a_re, a_im, w_re, w_im, &cz);
         if (cst != BM_OK) return cst;
         nufft_need nd;
@@ -5284,10 +5319,10 @@ bm_status bm_gpu_nufft_czt_c32_encode(bm_gpu_nufft *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[NS_STAT], 0u, 1u);
-        enc_czt_core(enc, ctx->cache, sc, cz, xb, x_in.off, yb, y_out.off, n_in,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[NS_STAT], 0u, 1u);
+        enc_czt_core(enc, lazy_cache_get(ctx), sc, cz, xb, x_in.off, yb, y_out.off, n_in,
                      n_out, L, batch);
-        enc_write_summary(enc, ctx->cache, sc, yb, y_out.off, batch * n_out, sb,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc, yb, y_out.off, batch * n_out, sb,
                           summary.off, batch, L, 1u, 1u, 0);
         [enc endEncoding];
         sc.doneSig++;
@@ -5304,6 +5339,7 @@ bm_status bm_gpu_nufft_recon_2d_c32_encode(
     bm_nufft_buf w_out, const bm_nufft_recon_params *params,
     bm_nufft_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || x.buf == NULL || y.buf == NULL ||
         y_meas.buf == NULL || x_out.buf == NULL || m == 0u || nx == 0u ||
         ny == 0u || batch == 0u || !valid_sign(isign)) {
@@ -5384,10 +5420,10 @@ bm_status bm_gpu_nufft_recon_2d_c32_encode(
         uint32_t py = next_pow2_u32(2u * ny);
         if (px < 16u) px = 16u;
         if (py < 16u) py = 16u;
-        id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nx, nfx, w_ker, 0);
-        id<MTLBuffer> ipy = get_deconv_buf(ctx->cache, ctx->dev, ny, nfy, w_ker, 0);
-        id<MTLBuffer> ip2x = get_deconv_buf(ctx->cache, ctx->dev, 2u * nx, nf2x, w_ker, 0);
-        id<MTLBuffer> ip2y = get_deconv_buf(ctx->cache, ctx->dev, 2u * ny, nf2y, w_ker, 0);
+        id<MTLBuffer> ipx = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nx, nfx, w_ker, 0);
+        id<MTLBuffer> ipy = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, ny, nfy, w_ker, 0);
+        id<MTLBuffer> ip2x = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, 2u * nx, nf2x, w_ker, 0);
+        id<MTLBuffer> ip2y = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, 2u * ny, nf2y, w_ker, 0);
         if (!ipx || !ipy || !ip2x || !ip2y) return BM_ERR_METAL;
 
         nufft_need nd;
@@ -5403,13 +5439,13 @@ bm_status bm_gpu_nufft_recon_2d_c32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[NS_STAT], 0u, 1u);
-        enc_recon_2d_core(enc, ctx->cache, sc, xb, x.off, yb, y.off, ymb,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[NS_STAT], 0u, 1u);
+        enc_recon_2d_core(enc, lazy_cache_get(ctx), sc, xb, x.off, yb, y.off, ymb,
                           y_meas.off, winb, w_in.off, xob, x_out.off, wob,
                           w_out.off, ipx, ipy, ip2x, ip2y, m, nx, ny, batch,
                           isign, w_ker, pm_iters, cg_iters, lambda, cg_tol,
                           fft_order, pbc, fixed_iters);
-        enc_write_summary(enc, ctx->cache, sc, xob, x_out.off, batch * nx * ny,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc, xob, x_out.off, batch * nx * ny,
                           sb, summary.off, batch, px, py, 1u, 1);
         [enc endEncoding];
         sc.doneSig++;
@@ -5534,11 +5570,11 @@ static bm_status gpu_type12_sync_common(
             return st;
         }
 
-        id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nx, nfx, w, fft_order);
+        id<MTLBuffer> ipx = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nx, nfx, w, fft_order);
         id<MTLBuffer> ipy =
-            dim >= 2u ? get_deconv_buf(ctx->cache, ctx->dev, ny, nfy, w, fft_order) : nil;
+            dim >= 2u ? get_deconv_buf(lazy_cache_get(ctx), ctx->dev, ny, nfy, w, fft_order) : nil;
         id<MTLBuffer> ipz =
-            dim >= 3u ? get_deconv_buf(ctx->cache, ctx->dev, nz, nfz, w, fft_order) : nil;
+            dim >= 3u ? get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nz, nfz, w, fft_order) : nil;
         if (ipx == nil || (dim >= 2u && ipy == nil) || (dim >= 3u && ipz == nil)) {
             return BM_ERR_METAL;
         }
@@ -5582,8 +5618,8 @@ static bm_status gpu_type12_sync_common(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_zero_u32(e1, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
-                enc_type2_core(e1, ctx->cache, ctx->sync_scratch, dim, xb, x.off,
+                enc_zero_u32(e1, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+                enc_type2_core(e1, lazy_cache_get(ctx), ctx->sync_scratch, dim, xb, x.off,
                                yb, y.off, zb, z.off, ib, in_b.off, ob, out_b.off,
                                ipx, ipy, ipz, m, 0u, nx, ny, nz, nfx, nfy, nfz, w,
                                1u, inv, fft_order, pbc,
@@ -5612,19 +5648,19 @@ static bm_status gpu_type12_sync_common(
                 id<MTLBuffer> y_bind = yb != nil ? yb : xb;
                 id<MTLBuffer> z_bind = zb != nil ? zb : xb;
                 const uint32_t wi = es_width_idx(w);
-                InterpP ip = {g_m, m, nfx, nfy, nfz, w, ctx->cache->es_deg[wi],
-                              ctx->cache->es_wpad[wi], ctx->cache->es_off[wi],
+                InterpP ip = {g_m, m, nfx, nfy, nfz, w, lazy_cache_get(ctx)->es_deg[wi],
+                              lazy_cache_get(ctx)->es_wpad[wi], lazy_cache_get(ctx)->es_off[wi],
                               1u, dim, 0u, (uint32_t)(x.off >> 2),
                               (uint32_t)(y.off >> 2), (uint32_t)(z.off >> 2),
                               (uint32_t)(out_b.off >> 2)};
-                [e2 setComputePipelineState:ctx->cache->pso[KN_INTERP]];
+                [e2 setComputePipelineState:lazy_cache_get(ctx)->pso[KN_INTERP]];
                 [e2 setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:0u atIndex:0u];
                 [e2 setBuffer:xb offset:0u atIndex:1u];
                 [e2 setBuffer:y_bind offset:0u atIndex:2u];
                 [e2 setBuffer:z_bind offset:0u atIndex:3u];
                 [e2 setBuffer:ctx->sync_scratch->_sh[NS_STAT] offset:0u atIndex:4u];
                 [e2 setBuffer:ob offset:0u atIndex:5u];
-                [e2 setBuffer:ctx->cache->es_tab offset:0u atIndex:6u];
+                [e2 setBuffer:lazy_cache_get(ctx)->es_tab offset:0u atIndex:6u];
                 [e2 setBuffer:ctx->sync_scratch->_sh[NS_STAT] offset:0u atIndex:7u];
                 [e2 setBytes:&ip length:sizeof ip atIndex:8u];
                 [e2 dispatchThreadgroups:MTLSizeMake(div_up(g_m, 128u), 1u, 1u)
@@ -5795,14 +5831,14 @@ static bm_status gpu_type12_sync_common(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
         if (!is_type2) {
-            enc_type1_core(enc, ctx->cache, ctx->sync_scratch, dim, xb, x.off,
+            enc_type1_core(enc, lazy_cache_get(ctx), ctx->sync_scratch, dim, xb, x.off,
                            yb, y.off, zb, z.off, ib, in_b.off, ob, out_b.off,
                            ipx, ipy, ipz, m, nx, ny, nz, nfx, nfy, nfz, w,
                            g_items, inv, fft_order, pbc);
         } else {
-            enc_type2_core(enc, ctx->cache, ctx->sync_scratch, dim, xb, x.off,
+            enc_type2_core(enc, lazy_cache_get(ctx), ctx->sync_scratch, dim, xb, x.off,
                            yb, y.off, zb, z.off, ib, in_b.off, ob, out_b.off,
                            ipx, ipy, ipz, m, m, nx, ny, nz, nfx, nfy, nfz, w,
                            g_items, inv, fft_order, pbc, nil);
@@ -5976,8 +6012,8 @@ static bm_status gpu_check_private_finite_f32_locked(bm_gpu_nufft *ctx,
     id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     if (cmd == nil || enc == nil) return BM_ERR_METAL;
-    enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
-    [enc setComputePipelineState:ctx->cache->pso[KN_MINMAX_P1]];
+    enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KN_MINMAX_P1]];
     [enc setBuffer:buf offset:0u atIndex:0u];
     [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:0u atIndex:1u];
     [enc setBuffer:ctx->sync_scratch->_sh[NS_STAT] offset:0u atIndex:2u];
@@ -6015,8 +6051,8 @@ static bm_status gpu_type3_probe_private_nf(
     id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     if (cmd == nil || enc == nil) return BM_ERR_METAL;
-    enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
-    [enc setComputePipelineState:ctx->cache->pso[KN_MINMAX_P1]];
+    enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KN_MINMAX_P1]];
     [enc setBuffer:ctx->sync_scratch->_sh[NS_STAT] offset:0u atIndex:2u];
 
     for (uint32_t g = 0u; g < n_groups; g++) {
@@ -6294,9 +6330,9 @@ static bm_status gpu_type3_sync_common(
             pthread_mutex_unlock(&ctx->lock);
         }
 
-        id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nfx >> 1, nfx, w, 0);
+        id<MTLBuffer> ipx = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nfx >> 1, nfx, w, 0);
         id<MTLBuffer> ipy =
-            dim >= 2u ? get_deconv_buf(ctx->cache, ctx->dev, nfy >> 1, nfy, w, 0) : nil;
+            dim >= 2u ? get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nfy >> 1, nfy, w, 0) : nil;
         if (ipx == nil || (dim >= 2u && ipy == nil)) return BM_ERR_METAL;
 
         const int op = dim == 1u ? NOP_T3_1D : NOP_T3_2D;
@@ -6369,8 +6405,8 @@ static bm_status gpu_type3_sync_common(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
-        enc_type3_core(enc, ctx->cache, ctx->sync_scratch, dim, xb, x.off, yb,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+        enc_type3_core(enc, lazy_cache_get(ctx), ctx->sync_scratch, dim, xb, x.off, yb,
                        y.off, cb_, c_in.off, sxb, sx.off, syb, sy.off, fb,
                        f_out.off, ipx, ipy, m, k, nfx, nfy, w, g_items, isign,
                        pbc);
@@ -6539,7 +6575,7 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
         }
 
         BmNufftCztEntry *cz = nil;
-        bm_status cst0 = get_czt_entry(ctx->cache, ctx->dev, n_in, n_out, L,
+        bm_status cst0 = get_czt_entry(lazy_cache_get(ctx), ctx->dev, n_in, n_out, L,
                                        a_re, a_im, w_re, w_im, &cz);
         if (cst0 != BM_OK) {
             // Check input finiteness ONLY on error so NONFINITE > RANGE across
@@ -6624,8 +6660,8 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
-        enc_czt_core(enc, ctx->cache, ctx->sync_scratch, cz, xb, x_in.off, yb,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+        enc_czt_core(enc, lazy_cache_get(ctx), ctx->sync_scratch, cz, xb, x_in.off, yb,
                      y_out.off, n_in, n_out, L, g_items);
         [enc endEncoding];
 
@@ -6819,10 +6855,10 @@ bm_status bm_gpu_nufft_recon_2d_c32(bm_gpu_nufft *ctx, bm_nufft_buf x,
         const uint32_t nfy = bm_nufft_fine_len(ny, w_ker);
         const uint32_t nf2x = bm_nufft_fine_len(2u * nx, w_ker);
         const uint32_t nf2y = bm_nufft_fine_len(2u * ny, w_ker);
-        id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nx, nfx, w_ker, 0);
-        id<MTLBuffer> ipy = get_deconv_buf(ctx->cache, ctx->dev, ny, nfy, w_ker, 0);
-        id<MTLBuffer> ip2x = get_deconv_buf(ctx->cache, ctx->dev, 2u * nx, nf2x, w_ker, 0);
-        id<MTLBuffer> ip2y = get_deconv_buf(ctx->cache, ctx->dev, 2u * ny, nf2y, w_ker, 0);
+        id<MTLBuffer> ipx = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, nx, nfx, w_ker, 0);
+        id<MTLBuffer> ipy = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, ny, nfy, w_ker, 0);
+        id<MTLBuffer> ip2x = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, 2u * nx, nf2x, w_ker, 0);
+        id<MTLBuffer> ip2y = get_deconv_buf(lazy_cache_get(ctx), ctx->dev, 2u * ny, nf2y, w_ker, 0);
         if (!ipx || !ipy || !ip2x || !ip2y) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6905,8 +6941,8 @@ bm_status bm_gpu_nufft_recon_2d_c32(bm_gpu_nufft *ctx, bm_nufft_buf x,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
-        enc_recon_2d_core(enc, ctx->cache, ctx->sync_scratch, xb, x.off, yb,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+        enc_recon_2d_core(enc, lazy_cache_get(ctx), ctx->sync_scratch, xb, x.off, yb,
                           y.off, ymb, y_meas.off, winb, w_in.off, xob,
                           x_out.off, wob, w_out.off, ipx, ipy, ip2x, ip2y, m,
                           nx, ny, g_items, isign, w_ker, pm_iters, cg_iters,

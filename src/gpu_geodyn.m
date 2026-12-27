@@ -4366,6 +4366,37 @@ struct bm_gpu_geodyn {
     uint32_t hnext;
 };
 
+static pthread_mutex_t g_geodyn_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static BmGeoPsoCache *lazy_cache_build(bm_gpu_geodyn *c, char *msg, size_t msg_sz)
+{
+    if (c == nil) return nil;
+    void *raw = __atomic_load_n((void **)(void *)&c->cache, __ATOMIC_ACQUIRE);
+    BmGeoPsoCache *have = (__bridge BmGeoPsoCache *)raw;
+    if (have != nil) return have;
+    pthread_mutex_lock(&g_geodyn_build_lock);
+    if (c->cache == nil) {
+        BmGeoPsoCache *built = geo_get_cache(c->dev, msg, msg_sz);
+        if (built != nil) {
+            __atomic_store_n((void **)(void *)&c->cache, (__bridge void *)built,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    BmGeoPsoCache *out = (__bridge BmGeoPsoCache *)__atomic_load_n((void **)(void *)&c->cache,
+                                                   __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_geodyn_build_lock);
+    return out;
+}
+
+static BmGeoPsoCache *lazy_cache_get(const bm_gpu_geodyn *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_geodyn *)ctx_in, nil, 0u);
+}
+
 static inline uint64_t geo_hetero_key(uint32_t pillar, uint32_t a, uint32_t b,
                                       uint32_t c)
 {
@@ -4554,8 +4585,6 @@ bm_status bm_gpu_geodyn_create(void *device, void *queue, bm_geodyn_mode mode,
             set_msg(message, message_size, "Metal queue device mismatch");
             return BM_ERR_ARG;
         }
-        BmGeoPsoCache *cache = geo_get_cache(dev, message, message_size);
-        if (cache == nil) return BM_ERR_METAL;
 
         bm_gpu_geodyn *ctx = (bm_gpu_geodyn *)calloc(1u, sizeof *ctx);
         if (ctx == NULL) {
@@ -4564,11 +4593,19 @@ bm_status bm_gpu_geodyn_create(void *device, void *queue, bm_geodyn_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->mode = mode;
         pthread_mutex_init(&ctx->mu, NULL);
         ctx->pool = [NSMutableArray new];
         ctx->split_override = 0.0f;
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GEODYN_CPU && mode != BM_GEODYN_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == nil) {
+        bm_gpu_geodyn_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         set_msg(message, message_size, "ok");
         return BM_OK;
@@ -4587,7 +4624,9 @@ void bm_gpu_geodyn_free(bm_gpu_geodyn *ctx)
         ctx->pool = nil;
         pthread_mutex_unlock(&ctx->mu);
         pthread_mutex_destroy(&ctx->mu);
-        ctx->cache = nil;
+        // The cache is owned by the device-keyed table, not by this
+        // context, so clearing the field must not release it.
+        __atomic_store_n((void **)(void *)&ctx->cache, NULL, __ATOMIC_RELEASE);
         ctx->queue = nil;
         ctx->dev = nil;
         free(ctx);
@@ -4915,7 +4954,8 @@ static bm_status stokes_encode_core(
     bm_geodyn_buf temp_out, bm_geodyn_buf stokes_summary_out,
     bm_geodyn_buf summary, const bm_geodyn_stokes_params *params, int need_met)
 {
-    BmGeoPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGeoPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_STOKES_PMEAN_PART], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_STOKES_PMEAN_FIN], 32u) ||
         !pso_fits_sg32(cache->pso[PSO_STOKES_PSUB_AND_FIN], 256u) ||
@@ -5606,7 +5646,8 @@ static bm_status okada_encode_core(
     bm_geodyn_buf summary, const bm_geodyn_okada_params *params, uint32_t o0,
     uint32_t o1, int need_met)
 {
-    BmGeoPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGeoPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_OKADA_EVAL], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_REDUCE_BATCH_MET], 32u)) {
         return BM_ERR_METAL;
@@ -5913,7 +5954,8 @@ static bm_status flexure_encode_core(
     bm_geodyn_buf flex_summary_out, bm_geodyn_buf summary,
     const bm_geodyn_flexure_params *params, int need_met)
 {
-    BmGeoPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGeoPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_FLEX_VAL], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_QSCALE_FIN], 32u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_PCG_INIT], 256u) ||
@@ -6335,7 +6377,8 @@ static bm_status subduction_encode_core(
     bm_geodyn_buf summary, const bm_geodyn_subduction_params *params,
     int need_met)
 {
-    BmGeoPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGeoPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_SUB_ADI_PCR], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_F32_TRANSPOSE], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_SUB_RED_PART], 256u) ||
@@ -6692,7 +6735,8 @@ static bm_status viscoelastic_encode_core(
     const bm_geodyn_viscoelastic_params *params, uint32_t b0, uint32_t b1,
     int need_met)
 {
-    BmGeoPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGeoPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_VISCO_EVAL], 64u) ||
         !pso_fits_sg32(cache->pso[PSO_REDUCE_BATCH_MET], 32u)) {
         return BM_ERR_METAL;
@@ -6989,7 +7033,8 @@ static bm_status gia_encode_core(
     bm_geodyn_buf horiz_v_out, bm_geodyn_buf gia_summary_out,
     bm_geodyn_buf summary, const bm_geodyn_gia_params *params, int need_met)
 {
-    BmGeoPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGeoPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_GIA_VAL_OC], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_GIA_OC_FIN], 32u) ||
         !pso_fits_sg32(cache->pso[PSO_GIA_FFT_FWD_ROWS], 256u) ||

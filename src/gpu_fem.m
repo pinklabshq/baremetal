@@ -1813,6 +1813,32 @@ struct bm_gpu_fem {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_fem_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static fem_gpu_cache *lazy_cache_build(bm_gpu_fem *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    fem_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_fem_build_lock);
+    if (c->cache == NULL) {
+        fem_gpu_cache *built = get_fem_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    fem_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_fem_build_lock);
+    return out;
+}
+
+static fem_gpu_cache *lazy_cache_get(const bm_gpu_fem *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_fem *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_fem *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + FEM_GPU_SPIN_TIMEOUT_NS;
@@ -2068,10 +2094,6 @@ bm_status bm_gpu_fem_create(void *device, void *queue, bm_fem_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        fem_gpu_cache *cache = get_fem_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmFemScratch *sync_sc = [[BmFemScratch alloc] init];
         BmFemScratchPool *pool = [[BmFemScratchPool alloc] init];
@@ -2090,11 +2112,19 @@ bm_status bm_gpu_fem_create(void *device, void *queue, bm_fem_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_FEM_CPU && mode != BM_FEM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_fem_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2893,6 +2923,7 @@ bm_status bm_gpu_fem_tet_prep_f32_encode(
     void *mass_buf, size_t mass_off, void *summary_buf, size_t summary_off,
     const bm_fem_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_fem_params_check(params, 0u);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || !check_mesh_dims(n_verts, n_tets) ||
@@ -2940,7 +2971,7 @@ bm_status bm_gpu_fem_tet_prep_f32_encode(
               bufs_overlap(sb, summary_off, s_b, mb, mass_off, m_b)))) {
             return BM_ERR_ARG;
         }
-        st = check_prep_psos(ctx->cache);
+        st = check_prep_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmFemScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -2957,7 +2988,7 @@ bm_status bm_gpu_fem_tet_prep_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_prep_core(enc, ctx->cache, n_verts, 0u, n_tets, rho, x0b, x0_off,
+        encode_prep_core(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, rho, x0b, x0_off,
                          tb, tets_off, dmb, dm_inv_off, vb, vol_off, mb,
                          mass_off, sc->_sh[FEM_SC_SH_STATE],
                          sc->_priv[FEM_SC_PRIV_PARTA], sb, summary_off,
@@ -2979,6 +3010,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32_encode(
     const bm_fem_tet_coloring *coloring, void *f_out_buf, size_t f_out_off,
     void *energy_buf, size_t energy_off, const bm_fem_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_fem_params_check(params, BM_FEM_FORCE_ACCUMULATE);
     if (st != BM_OK) return st;
     if (tet_lame_buf == NULL) {
@@ -3030,7 +3062,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32_encode(
               bufs_overlap(eb, energy_off, e_b, fb, f_out_off, x_b)))) {
             return BM_ERR_ARG;
         }
-        st = check_nh_psos(ctx->cache, coloring != NULL);
+        st = check_nh_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         BmFemScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -3053,7 +3085,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32_encode(
                          (params->flags & BM_FEM_FORCE_ACCUMULATE) != 0u);
         const float mu = mat != NULL ? mat->mu : 1.0f;
         const float lam = mat != NULL ? mat->lambda : 1.0f;
-        encode_nh_core(enc, ctx->cache, n_verts, 0u, n_tets, mu, lam, xb, x_off,
+        encode_nh_core(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, mu, lam, xb, x_off,
                        tb, tets_off, dmb, dm_inv_off, vb, vol_off, lb,
                        tet_lame_off, coloring, order_b, fb, f_out_off, acc,
                        eb != nil, sc->_priv[FEM_SC_PRIV_PARTA], eb, energy_off,
@@ -3076,6 +3108,7 @@ bm_status bm_gpu_fem_tet_stiffness_f32_encode(
     const bm_fem_tet_coloring *coloring, void *y_out_buf, size_t y_out_off,
     const bm_fem_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_fem_params_check(params, BM_FEM_FORCE_ACCUMULATE);
     if (st != BM_OK) return st;
     if (tet_lame_buf == NULL) {
@@ -3123,7 +3156,7 @@ bm_status bm_gpu_fem_tet_stiffness_f32_encode(
              bufs_overlap(yb, y_out_off, x_b, lb, tet_lame_off, l_b))) {
             return BM_ERR_ARG;
         }
-        st = check_stiff_psos(ctx->cache, coloring != NULL);
+        st = check_stiff_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         BmFemScratch *sc = nil;
@@ -3148,14 +3181,14 @@ bm_status bm_gpu_fem_tet_stiffness_f32_encode(
         const float mu = mat != NULL ? mat->mu : 1.0f;
         const float lam = mat != NULL ? mat->lambda : 1.0f;
         if (!acc) {
-            encode_zero_f32(enc, ctx->cache, yb, y_out_off, n_verts * 3u);
+            encode_zero_f32(enc, lazy_cache_get(ctx), yb, y_out_off, n_verts * 3u);
         }
-        encode_stiff_tet_only(enc, ctx->cache, n_verts, 0u, n_tets, mu, lam, ub,
+        encode_stiff_tet_only(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, mu, lam, ub,
                               u_off, tb, tets_off, dmb, dm_inv_off, vb, vol_off,
                               lb, tet_lame_off, coloring, order_b, yb,
                               y_out_off, nil, 0);
         if (alpha_m > 0.0f) {
-            encode_mass_add(enc, ctx->cache, n_verts, alpha_m, yb, y_out_off,
+            encode_mass_add(enc, lazy_cache_get(ctx), n_verts, alpha_m, yb, y_out_off,
                             ub, u_off, mb, mass_off);
         }
         [enc endEncoding];
@@ -3177,6 +3210,7 @@ bm_status bm_gpu_fem_tet_diag_f32_encode(
     size_t tet_lame_off, const bm_fem_tet_coloring *coloring,
     void *diag_inv_buf, size_t diag_inv_off, const bm_fem_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_fem_params_check(params, 0u);
     if (st != BM_OK) return st;
     if (tet_lame_buf == NULL) {
@@ -3222,7 +3256,7 @@ bm_status bm_gpu_fem_tet_diag_f32_encode(
              bufs_overlap(outb, diag_inv_off, o_b, lb, tet_lame_off, l_b))) {
             return BM_ERR_ARG;
         }
-        st = check_diag_psos(ctx->cache);
+        st = check_diag_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmFemScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -3240,7 +3274,7 @@ bm_status bm_gpu_fem_tet_diag_f32_encode(
         }
         const float mu = mat != NULL ? mat->mu : 1.0f;
         const float lam = mat != NULL ? mat->lambda : 1.0f;
-        encode_diag_core(enc, ctx->cache, n_verts, 0u, n_tets, mu, lam, alpha_m,
+        encode_diag_core(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, mu, lam, alpha_m,
                          tb, tets_off, dmb, dm_inv_off, vb, vol_off, mb,
                          mass_off, lb, tet_lame_off, sc->_priv[FEM_SC_PRIV_A],
                          outb, diag_inv_off, 1);
@@ -3263,6 +3297,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32_encode(
     const bm_fem_tet_coloring *coloring, void *u_out_buf, size_t u_out_off,
     void *summary_buf, size_t summary_off, const bm_fem_pcg_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_fem_pcg_params_check(params);
     if (st != BM_OK) return st;
     const float mu = params != NULL ? params->mu : 1.0f;
@@ -3340,7 +3375,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32_encode(
                bufs_overlap(sb, summary_off, s_b, dib, diag_inv_off, di_b))))) {
             return BM_ERR_ARG;
         }
-        st = check_pcg_psos(ctx->cache, coloring != NULL);
+        st = check_pcg_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         BmFemScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -3368,7 +3403,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_pcg_core(enc, ctx->cache, n_verts, n_tets, mu, lam, alpha_m,
+        encode_pcg_core(enc, lazy_cache_get(ctx), n_verts, n_tets, mu, lam, alpha_m,
                         max_iters, rtol, fixed_iters, tb, tets_off, dmb,
                         dm_inv_off, vb, vol_off, mb, mass_off, lb, tet_lame_off,
                         fxb, fixed_off, ubc, u_bc_off, rhs, rhs_off, dib,
@@ -3393,6 +3428,7 @@ bm_status bm_gpu_fem_tet_explicit_steps_f32_encode(
     void *f_out_buf, size_t f_out_off, void *summary_buf, size_t summary_off,
     const bm_fem_explicit_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_fem_explicit_params_check(params);
     if (st != BM_OK) return st;
     const float mu = params != NULL ? params->mu : 1.0f;
@@ -3473,7 +3509,7 @@ bm_status bm_gpu_fem_tet_explicit_steps_f32_encode(
                 }
             }
         }
-        st = check_exp_psos(ctx->cache, coloring != NULL);
+        st = check_exp_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         BmFemScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -3494,7 +3530,7 @@ bm_status bm_gpu_fem_tet_explicit_steps_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_explicit_core(enc, ctx->cache, n_verts, n_tets, mu, lam, dt,
+        encode_explicit_core(enc, lazy_cache_get(ctx), n_verts, n_tets, mu, lam, dt,
                              damp, gx, gy, gz, n_steps, is_verlet, tb, tets_off,
                              dmb, dm_inv_off, vb, vol_off, mb, mass_off, lb,
                              tet_lame_off, fxb, fixed_off, feb, f_ext_off,
@@ -3593,7 +3629,7 @@ bm_status bm_gpu_fem_tet_prep_f32(bm_gpu_fem *ctx, uint32_t n_verts,
                 (float *)vb.contents, (float *)mb.contents, params, info);
         }
 
-        st = check_prep_psos(ctx->cache);
+        st = check_prep_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -3623,7 +3659,7 @@ bm_status bm_gpu_fem_tet_prep_f32(bm_gpu_fem *ctx, uint32_t n_verts,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_prep_core(enc, ctx->cache, n_verts, 0u, gpu_tets, rho,
+                encode_prep_core(enc, lazy_cache_get(ctx), n_verts, 0u, gpu_tets, rho,
                                  x0b, 0u, tb, 0u, dmb, 0u, vb, 0u, mb, 0u,
                                  sc->_sh[FEM_SC_SH_STATE],
                                  sc->_priv[FEM_SC_PRIV_PARTA], nil, 0u, 0);
@@ -3708,7 +3744,7 @@ bm_status bm_gpu_fem_tet_prep_f32(bm_gpu_fem *ctx, uint32_t n_verts,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_prep_core(enc, ctx->cache, n_verts, 0u, n_tets, rho, x0b, 0u, tb,
+        encode_prep_core(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, rho, x0b, 0u, tb,
                          0u, dmb, 0u, vb, 0u, mb, 0u, sc->_sh[FEM_SC_SH_STATE],
                          sc->_priv[FEM_SC_PRIV_PARTA], nil, 0u, 0);
         [enc endEncoding];
@@ -3808,7 +3844,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
                 (float *)fb.contents, energy_out, params, info);
         }
 
-        st = check_nh_psos(ctx->cache, coloring != NULL);
+        st = check_nh_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -3841,7 +3877,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_nh_core(enc, ctx->cache, n_verts, 0u, gpu_tets, mu, lam,
+                encode_nh_core(enc, lazy_cache_get(ctx), n_verts, 0u, gpu_tets, mu, lam,
                                xb, 0u, tb, 0u, dmb, 0u, vb, 0u, lb, 0u, NULL,
                                nil, fb, 0u, acc, want_e,
                                sc->_priv[FEM_SC_PRIV_PARTA], nil, 0u,
@@ -3946,7 +3982,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_nh_core(enc, ctx->cache, n_verts, 0u, n_tets, mu, lam, xb, 0u,
+        encode_nh_core(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, mu, lam, xb, 0u,
                        tb, 0u, dmb, 0u, vb, 0u, lb, 0u, coloring, order_b, fb,
                        0u, acc, want_e, sc->_priv[FEM_SC_PRIV_PARTA], nil, 0u,
                        sc->_sh[FEM_SC_SH_STATE]);
@@ -4047,7 +4083,7 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
                 (float *)yb.contents, params, info);
         }
 
-        st = check_stiff_psos(ctx->cache, coloring != NULL);
+        st = check_stiff_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -4078,13 +4114,13 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
                     return BM_ERR_METAL;
                 }
                 if (!acc) {
-                    encode_zero_f32(enc, ctx->cache, yb, 0u, n_verts * 3u);
+                    encode_zero_f32(enc, lazy_cache_get(ctx), yb, 0u, n_verts * 3u);
                 }
-                encode_stiff_tet_only(enc, ctx->cache, n_verts, 0u, gpu_tets,
+                encode_stiff_tet_only(enc, lazy_cache_get(ctx), n_verts, 0u, gpu_tets,
                                       mu, lam, ub, 0u, tb, 0u, dmb, 0u, vb, 0u,
                                       lb, 0u, NULL, nil, yb, 0u, nil, 0);
                 if (alpha_m > 0.0f) {
-                    encode_mass_add(enc, ctx->cache, n_verts, alpha_m, yb, 0u,
+                    encode_mass_add(enc, lazy_cache_get(ctx), n_verts, alpha_m, yb, 0u,
                                     ub, 0u, mb, 0u);
                 }
                 [enc endEncoding];
@@ -4176,13 +4212,13 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
             return BM_ERR_METAL;
         }
         if (!acc) {
-            encode_zero_f32(enc, ctx->cache, yb, 0u, n_verts * 3u);
+            encode_zero_f32(enc, lazy_cache_get(ctx), yb, 0u, n_verts * 3u);
         }
-        encode_stiff_tet_only(enc, ctx->cache, n_verts, 0u, n_tets, mu, lam, ub,
+        encode_stiff_tet_only(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, mu, lam, ub,
                               0u, tb, 0u, dmb, 0u, vb, 0u, lb, 0u, coloring,
                               order_b, yb, 0u, nil, 0);
         if (alpha_m > 0.0f) {
-            encode_mass_add(enc, ctx->cache, n_verts, alpha_m, yb, 0u, ub, 0u,
+            encode_mass_add(enc, lazy_cache_get(ctx), n_verts, alpha_m, yb, 0u, ub, 0u,
                             mb, 0u);
         }
         [enc endEncoding];
@@ -4264,7 +4300,7 @@ bm_status bm_gpu_fem_tet_diag_f32(
                 (float *)outb.contents, params);
         }
 
-        st = check_diag_psos(ctx->cache);
+        st = check_diag_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -4288,7 +4324,7 @@ bm_status bm_gpu_fem_tet_diag_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_diag_core(enc, ctx->cache, n_verts, 0u, gpu_tets, mu,
+                encode_diag_core(enc, lazy_cache_get(ctx), n_verts, 0u, gpu_tets, mu,
                                  lam, alpha_m, tb, 0u, dmb, 0u, vb, 0u, mb, 0u,
                                  lb, 0u, sc->_sh[FEM_SC_SH_ORDER], outb, 0u, 0);
                 [enc endEncoding];
@@ -4380,7 +4416,7 @@ bm_status bm_gpu_fem_tet_diag_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_diag_core(enc, ctx->cache, n_verts, 0u, n_tets, mu, lam, alpha_m,
+        encode_diag_core(enc, lazy_cache_get(ctx), n_verts, 0u, n_tets, mu, lam, alpha_m,
                          tb, 0u, dmb, 0u, vb, 0u, mb, 0u, lb, 0u,
                          sc->_priv[FEM_SC_PRIV_A], outb, 0u, 1);
         [enc endEncoding];
@@ -4479,7 +4515,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32(
                 (float *)uob.contents, params, info);
         }
 
-        st = check_pcg_psos(ctx->cache, coloring != NULL);
+        st = check_pcg_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -4637,8 +4673,8 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32(
                         pthread_mutex_unlock(&ctx->lock);
                         return BM_ERR_METAL;
                     }
-                    encode_zero_f32(enc, ctx->cache, wsb, q_off, (uint32_t)n3);
-                    encode_stiff_tet_only(enc, ctx->cache, n_verts, 0u, gt, mu,
+                    encode_zero_f32(enc, lazy_cache_get(ctx), wsb, q_off, (uint32_t)n3);
+                    encode_stiff_tet_only(enc, lazy_cache_get(ctx), n_verts, 0u, gt, mu,
                                           lam, wsb, p_off, tb, 0u, dmb, 0u, vb,
                                           0u, lb, 0u, NULL, nil, wsb, q_off,
                                           nil, 0);
@@ -4802,7 +4838,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_pcg_core(enc, ctx->cache, n_verts, n_tets, mu, lam, alpha_m,
+        encode_pcg_core(enc, lazy_cache_get(ctx), n_verts, n_tets, mu, lam, alpha_m,
                         max_iters, rtol, fixed_iters, tb, 0u, dmb, 0u, vb, 0u,
                         mb, 0u, lb, 0u, fxb, 0u, ubc, 0u, rhs, 0u, dib, 0u,
                         coloring, order_b, uob, 0u, nil, 0u, sc);
@@ -4924,7 +4960,7 @@ bm_status bm_gpu_fem_tet_explicit_steps_f32(
                 fob != nil ? (float *)fob.contents : NULL, params, info);
         }
 
-        st = check_exp_psos(ctx->cache, coloring != NULL);
+        st = check_exp_psos(lazy_cache_get(ctx), coloring != NULL);
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -4947,7 +4983,7 @@ bm_status bm_gpu_fem_tet_explicit_steps_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_explicit_core(enc, ctx->cache, n_verts, n_tets, mu, lam, dt,
+        encode_explicit_core(enc, lazy_cache_get(ctx), n_verts, n_tets, mu, lam, dt,
                              damp, gx, gy, gz, n_steps, is_verlet, tb, 0u, dmb,
                              0u, vb, 0u, mb, 0u, lb, 0u, fxb, 0u, feb, 0u,
                              coloring, order_b, xb, 0u, vob, 0u, fob, 0u, nil,

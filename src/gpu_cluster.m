@@ -3402,6 +3402,32 @@ struct bm_gpu_cluster {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_cluster_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static cluster_gpu_cache *lazy_cache_build(bm_gpu_cluster *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    cluster_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_cluster_build_lock);
+    if (c->cache == NULL) {
+        cluster_gpu_cache *built = get_cluster_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    cluster_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_cluster_build_lock);
+    return out;
+}
+
+static cluster_gpu_cache *lazy_cache_get(const bm_gpu_cluster *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_cluster *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_cluster *ctx, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + CL_GPU_SPIN_TIMEOUT_NS;
@@ -3647,11 +3673,6 @@ bm_status bm_gpu_cluster_create(void *device, void *queue, bm_cluster_mode mode,
             return BM_ERR_ARG;
         }
 
-        cluster_gpu_cache *cache =
-            get_cluster_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_cluster *ctx = (bm_gpu_cluster *)calloc(1u, sizeof *ctx);
         if (ctx == NULL) {
@@ -3662,7 +3683,6 @@ bm_status bm_gpu_cluster_create(void *device, void *queue, bm_cluster_mode mode,
         ctx->mode = mode;
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->event = [dev newSharedEvent];
         ctx->sync_scratch = [[BmClusterScratch alloc] init];
         ctx->encode_pool = [[BmClusterScratchPool alloc] init];
@@ -3675,6 +3695,15 @@ bm_status bm_gpu_cluster_create(void *device, void *queue, bm_cluster_mode mode,
             return BM_ERR_METAL;
         }
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CLUSTER_CPU && mode != BM_CLUSTER_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_cluster_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -3719,7 +3748,8 @@ static bm_status encode_km_assign_inner(
     id<MTLBuffer> labels_buf, size_t labels_off, id<MTLBuffer> min_dist_buf,
     size_t min_dist_off, int compute_xn2, int reduce_inertia)
 {
-    cluster_gpu_cache *ch = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    cluster_gpu_cache *ch = lazy_cache_get(ctx);
     const int need_md_storage = (min_dist_buf != nil) || reduce_inertia;
     const size_t xn2_bytes = (size_t)n_count * sizeof(float);
     const size_t cn2_bytes = (size_t)k * sizeof(float);
@@ -3851,7 +3881,8 @@ static bm_status encode_km_fit_inner(
     id<MTLBuffer> min_dist_buf, size_t min_dist_off, uint32_t max_iters,
     float tol_sq, int fixed_iters)
 {
-    cluster_gpu_cache *ch = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    cluster_gpu_cache *ch = lazy_cache_get(ctx);
     const uint32_t n_parts = choose_km_parts(n, k, d);
     const uint32_t red_p = (n + 2047u) / 2048u < 64u
                                ? ((n + 2047u) / 2048u)
@@ -4132,7 +4163,8 @@ static bm_status encode_gmm_em_inner(
     size_t ll_out_off, uint32_t max_iters, float reg_covar, float tol,
     int fixed_iters, int partial_only)
 {
-    cluster_gpu_cache *ch = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    cluster_gpu_cache *ch = lazy_cache_get(ctx);
     const uint32_t n_parts = choose_gmm_parts(n_count, k, d);
     const size_t w_bytes = (size_t)k * sizeof(float);
     const size_t kd_bytes = (size_t)k * d * sizeof(float);
@@ -4371,7 +4403,8 @@ static bm_status encode_lr_grad_inner(
     id<MTLBuffer> grad_w_buf, size_t grad_w_off, id<MTLBuffer> out_scalars_buf,
     size_t out_scalars_off, int partial_only)
 {
-    cluster_gpu_cache *ch = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    cluster_gpu_cache *ch = lazy_cache_get(ctx);
     const uint32_t ntg = choose_lr_ntg(n_count);
     const int use_f4_256 = (d <= 256u) && ((d & 3u) == 0u);
     const int use_f4_512 = (!use_f4_256) && (d <= 512u) && ((d & 3u) == 0u);
@@ -5222,7 +5255,7 @@ bm_status bm_gpu_cluster_kmeans_fit(bm_gpu_cluster *ctx, uint32_t n, uint32_t k,
 
         const uint32_t c_n = n - g_n;
         BmClusterScratch *sc = ctx->sync_scratch;
-        cluster_gpu_cache *ch = ctx->cache;
+        cluster_gpu_cache *ch = lazy_cache_get(ctx);
         const uint32_t n_parts = choose_km_parts(g_n, k, d);
         const size_t kd = (size_t)k * d;
 
@@ -5682,7 +5715,7 @@ bm_status bm_gpu_cluster_kmeans_pp(bm_gpu_cluster *ctx, uint32_t n, uint32_t k,
 
         pthread_mutex_lock(&ctx->lock);
         BmClusterScratch *sc = ctx->sync_scratch;
-        cluster_gpu_cache *ch = ctx->cache;
+        cluster_gpu_cache *ch = lazy_cache_get(ctx);
         const uint32_t use_hetero = (eff == BM_CLUSTER_HETERO);
         const uint64_t align =
             lcm_u64(cacheline_step_u64(4ull),

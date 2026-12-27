@@ -3367,6 +3367,32 @@ struct bm_gpu_cad {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_cad_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static cad_gpu_cache *lazy_cache_build(bm_gpu_cad *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    cad_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_cad_build_lock);
+    if (c->cache == NULL) {
+        cad_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    cad_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_cad_build_lock);
+    return out;
+}
+
+static cad_gpu_cache *lazy_cache_get(const bm_gpu_cad *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_cad *)ctx_in, NULL, 0u);
+}
+
 static uint64_t choose_gpu_items(uint64_t items, double frac, uint64_t step)
 {
     if (step == 0ull || items <= step || frac <= 0.0) return 0ull;
@@ -3540,8 +3566,6 @@ bm_status bm_gpu_cad_create(void *device, void *queue, bm_cad_mode mode,
             set_msg(message, message_size, "Metal refused a command queue");
             return BM_ERR_METAL;
         }
-        cad_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmCadScratch *sc = [[BmCadScratch alloc] init];
         BmCadScratchPool *pool = [[BmCadScratchPool alloc] init];
@@ -3563,10 +3587,18 @@ bm_status bm_gpu_cad_create(void *device, void *queue, bm_cad_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_sc = sc;
         ctx->enc_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CAD_CPU && mode != BM_CAD_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_cad_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -3754,6 +3786,7 @@ bm_status bm_gpu_cad_curve_eval_f32_encode(
     void *tan_ptr, size_t tan_off, void *kap_ptr, size_t kap_off, void *tau_ptr,
     size_t tau_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || ctrl_ptr == NULL ||
         knots_ptr == NULL || u_ptr == NULL || pos_ptr == NULL) {
         return BM_ERR_ARG;
@@ -3825,7 +3858,7 @@ bm_status bm_gpu_cad_curve_eval_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        curve_encode_core(enc, ctx->cache, st_buf, dummy, desc, desc->n_eval, 1,
+        curve_encode_core(enc, lazy_cache_get(ctx), st_buf, dummy, desc, desc->n_eval, 1,
                           ctrl_buf, ctrl_off, knots_buf, knots_off, u_buf,
                           u_off, cid_buf, cid_off, pos_buf, pos_off, d1_buf,
                           d1_off, d2_buf, d2_off, tan_buf, tan_off, kap_buf,
@@ -3996,7 +4029,7 @@ bm_status bm_gpu_cad_curve_eval_f32(bm_gpu_cad *ctx,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            curve_encode_core(enc, ctx->cache, st_buf, dummy, desc,
+            curve_encode_core(enc, lazy_cache_get(ctx), st_buf, dummy, desc,
                               (uint32_t)split, 0, ctrl_buf, 0u, knots_buf, 0u,
                               u_buf, 0u, cid_buf, 0u, pos_buf, 0u, d1_buf, 0u,
                               d2_buf, 0u, tan_buf, 0u, kap_buf, 0u, tau_buf, 0u,
@@ -4073,7 +4106,7 @@ bm_status bm_gpu_cad_curve_eval_f32(bm_gpu_cad *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        curve_encode_core(enc, ctx->cache, st_buf, dummy, desc, desc->n_eval, 1,
+        curve_encode_core(enc, lazy_cache_get(ctx), st_buf, dummy, desc, desc->n_eval, 1,
                           ctrl_buf, 0u, knots_buf, 0u, u_buf, 0u, cid_buf, 0u,
                           pos_buf, 0u, d1_buf, 0u, d2_buf, 0u, tan_buf, 0u,
                           kap_buf, 0u, tau_buf, 0u, sum_sc, 0u);
@@ -4200,6 +4233,7 @@ bm_status bm_gpu_cad_surf_eval_f32_encode(
     size_t duv_off, void *dvv_ptr, size_t dvv_off, void *ff_ptr, size_t ff_off,
     void *curv_ptr, size_t curv_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || ctrl_ptr == NULL ||
         ku_ptr == NULL || kv_ptr == NULL || uv_ptr == NULL || pos_ptr == NULL) {
         return BM_ERR_ARG;
@@ -4285,7 +4319,7 @@ bm_status bm_gpu_cad_surf_eval_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        surf_encode_core(enc, ctx->cache, st_buf, dummy, desc, desc->n_eval, 1,
+        surf_encode_core(enc, lazy_cache_get(ctx), st_buf, dummy, desc, desc->n_eval, 1,
                          ctrl_buf, ctrl_off, ku_buf, ku_off, kv_buf, kv_off,
                          uv_buf, uv_off, pid_buf, pid_off, pos_buf, pos_off,
                          nrm_buf, nrm_off, du_buf, du_off, dv_buf, dv_off,
@@ -4482,7 +4516,7 @@ bm_status bm_gpu_cad_surf_eval_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            surf_encode_core(enc, ctx->cache, st_buf, dummy, desc,
+            surf_encode_core(enc, lazy_cache_get(ctx), st_buf, dummy, desc,
                              (uint32_t)split, 0, ctrl_buf, 0u, ku_buf, 0u,
                              kv_buf, 0u, uv_buf, 0u, pid_buf, 0u, pos_buf, 0u,
                              nrm_buf, 0u, du_buf, 0u, dv_buf, 0u, duu_buf, 0u,
@@ -4563,7 +4597,7 @@ bm_status bm_gpu_cad_surf_eval_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        surf_encode_core(enc, ctx->cache, st_buf, dummy, desc, desc->n_eval, 1,
+        surf_encode_core(enc, lazy_cache_get(ctx), st_buf, dummy, desc, desc->n_eval, 1,
                          ctrl_buf, 0u, ku_buf, 0u, kv_buf, 0u, uv_buf, 0u,
                          pid_buf, 0u, pos_buf, 0u, nrm_buf, 0u, du_buf, 0u,
                          dv_buf, 0u, duu_buf, 0u, duv_buf, 0u, dvv_buf, 0u,
@@ -4756,6 +4790,7 @@ bm_status bm_gpu_cad_surf_tessellate_f32_encode(
     void *pdivs_ptr, size_t pdivs_off, void *cnt_ptr, size_t cnt_off,
     void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || ctrl_ptr == NULL ||
         ku_ptr == NULL || kv_ptr == NULL || verts_ptr == NULL ||
         nrms_ptr == NULL || idx_ptr == NULL || cnt_ptr == NULL) {
@@ -4824,7 +4859,7 @@ bm_status bm_gpu_cad_surf_tessellate_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        tess_encode_core(enc, ctx->cache, &pr, desc, ctrl_buf, ctrl_off, ku_buf,
+        tess_encode_core(enc, lazy_cache_get(ctx), &pr, desc, ctrl_buf, ctrl_off, ku_buf,
                          ku_off, kv_buf, kv_off, verts_buf, verts_off, nrms_buf,
                          nrms_off, uvs_buf, uvs_off, idx_buf, idx_off,
                          pdivs_buf, pdivs_off, cnt_buf, cnt_off, sum_buf,
@@ -4942,7 +4977,7 @@ bm_status bm_gpu_cad_surf_tessellate_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        tess_encode_core(enc, ctx->cache, &pr, desc, ctrl_buf, 0u, ku_buf, 0u,
+        tess_encode_core(enc, lazy_cache_get(ctx), &pr, desc, ctrl_buf, 0u, ku_buf, 0u,
                          kv_buf, 0u, verts_buf, 0u, nrms_buf, 0u, uvs_buf, 0u,
                          idx_buf, 0u, pdivs_buf, 0u, cnt_buf, 0u, sum_sc, 0u);
         [enc endEncoding];
@@ -5073,6 +5108,7 @@ bm_status bm_gpu_cad_closest_point_f32_encode(
     size_t nrm_off, void *pout_ptr, size_t pout_off, void *it_ptr,
     size_t it_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || ctrl_ptr == NULL ||
         ku_ptr == NULL || kv_ptr == NULL || q_ptr == NULL || uv_ptr == NULL ||
         pos_ptr == NULL) {
@@ -5144,7 +5180,7 @@ bm_status bm_gpu_cad_closest_point_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        cp_encode_core(enc, ctx->cache, &pr, desc, desc->n_queries, 1, ctrl_buf,
+        cp_encode_core(enc, lazy_cache_get(ctx), &pr, desc, desc->n_queries, 1, ctrl_buf,
                        ctrl_off, ku_buf, ku_off, kv_buf, kv_off, q_buf, q_off,
                        pid_buf, pid_off, uv_buf, uv_off, pos_buf, pos_off,
                        nrm_buf, nrm_off, pout_buf, pout_off, it_buf, it_off,
@@ -5316,7 +5352,7 @@ bm_status bm_gpu_cad_closest_point_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            cp_encode_core(enc, ctx->cache, &pr, desc, (uint32_t)split, 0,
+            cp_encode_core(enc, lazy_cache_get(ctx), &pr, desc, (uint32_t)split, 0,
                            ctrl_buf, 0u, ku_buf, 0u, kv_buf, 0u, q_buf, 0u,
                            pid_buf, 0u, uv_buf, 0u, pos_buf, 0u, nrm_buf, 0u,
                            pout_buf, 0u, it_buf, 0u, nil, 0u);
@@ -5395,7 +5431,7 @@ bm_status bm_gpu_cad_closest_point_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        cp_encode_core(enc, ctx->cache, &pr, desc, desc->n_queries, 1, ctrl_buf,
+        cp_encode_core(enc, lazy_cache_get(ctx), &pr, desc, desc->n_queries, 1, ctrl_buf,
                        0u, ku_buf, 0u, kv_buf, 0u, q_buf, 0u, pid_buf, 0u,
                        uv_buf, 0u, pos_buf, 0u, nrm_buf, 0u, pout_buf, 0u,
                        it_buf, 0u, sum_sc, 0u);
@@ -5524,6 +5560,7 @@ bm_status bm_gpu_cad_ray_nurbs_f32_encode(
     void *rays_ptr, size_t rays_off, void *hits_ptr, size_t hits_off,
     void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || ctrl_ptr == NULL ||
         ku_ptr == NULL || kv_ptr == NULL || rays_ptr == NULL ||
         hits_ptr == NULL) {
@@ -5582,7 +5619,7 @@ bm_status bm_gpu_cad_ray_nurbs_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        ray_encode_core(enc, ctx->cache, &pr, desc, desc->n_rays, 1, ctrl_buf,
+        ray_encode_core(enc, lazy_cache_get(ctx), &pr, desc, desc->n_rays, 1, ctrl_buf,
                         ctrl_off, ku_buf, ku_off, kv_buf, kv_off, rays_buf,
                         rays_off, hits_buf, hits_off, sum_buf, sum_off);
         [enc endEncoding];
@@ -5730,7 +5767,7 @@ bm_status bm_gpu_cad_ray_nurbs_f32(bm_gpu_cad *ctx, const bm_cad_ray_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            ray_encode_core(enc, ctx->cache, &pr, desc, (uint32_t)split, 0,
+            ray_encode_core(enc, lazy_cache_get(ctx), &pr, desc, (uint32_t)split, 0,
                             ctrl_buf, 0u, ku_buf, 0u, kv_buf, 0u, rays_buf, 0u,
                             hits_buf, 0u, nil, 0u);
             [enc endEncoding];
@@ -5801,7 +5838,7 @@ bm_status bm_gpu_cad_ray_nurbs_f32(bm_gpu_cad *ctx, const bm_cad_ray_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        ray_encode_core(enc, ctx->cache, &pr, desc, desc->n_rays, 1, ctrl_buf,
+        ray_encode_core(enc, lazy_cache_get(ctx), &pr, desc, desc->n_rays, 1, ctrl_buf,
                         0u, ku_buf, 0u, kv_buf, 0u, rays_buf, 0u, hits_buf, 0u,
                         sum_sc, 0u);
         [enc endEncoding];
@@ -6033,6 +6070,7 @@ bm_status bm_gpu_cad_csg_sdf_mc_f32_encode(
     size_t idx_off, void *cnt_ptr, size_t cnt_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || ops_ptr == NULL ||
         verts_ptr == NULL || nrms_ptr == NULL || idx_ptr == NULL ||
         cnt_ptr == NULL) {
@@ -6088,7 +6126,7 @@ bm_status bm_gpu_cad_csg_sdf_mc_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        csg_encode_core(enc, ctx->cache, &pr, desc, ops_buf, ops_off, sdf_buf,
+        csg_encode_core(enc, lazy_cache_get(ctx), &pr, desc, ops_buf, ops_off, sdf_buf,
                         sdf_off, verts_buf, verts_off, nrms_buf, nrms_off,
                         idx_buf, idx_off, cnt_buf, cnt_off, sum_buf, sum_off);
         [enc endEncoding];
@@ -6186,7 +6224,7 @@ bm_status bm_gpu_cad_csg_sdf_mc_f32(bm_gpu_cad *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        csg_encode_core(enc, ctx->cache, &pr, desc, ops_buf, 0u, sdf_buf, 0u,
+        csg_encode_core(enc, lazy_cache_get(ctx), &pr, desc, ops_buf, 0u, sdf_buf, 0u,
                         verts_buf, 0u, nrms_buf, 0u, idx_buf, 0u, cnt_buf, 0u,
                         sum_sc, 0u);
         [enc endEncoding];

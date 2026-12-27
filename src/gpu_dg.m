@@ -1996,6 +1996,32 @@ struct bm_gpu_dg {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_dg_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static dg_gpu_cache *lazy_cache_build(bm_gpu_dg *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    dg_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_dg_build_lock);
+    if (c->cache == NULL) {
+        dg_gpu_cache *built = get_dg_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    dg_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_dg_build_lock);
+    return out;
+}
+
+static dg_gpu_cache *lazy_cache_get(const bm_gpu_dg *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_dg *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_dg *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + DG_GPU_SPIN_TIMEOUT_NS;
@@ -2393,8 +2419,6 @@ bm_status bm_gpu_dg_create(void *device, void *queue, bm_dg_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        dg_gpu_cache *cache = get_dg_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmDgScratch *sync_sc = [[BmDgScratch alloc] init];
         BmDgScratchPool *pool = [[BmDgScratchPool alloc] init];
@@ -2413,11 +2437,19 @@ bm_status bm_gpu_dg_create(void *device, void *queue, bm_dg_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_DG_CPU && mode != BM_DG_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_dg_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2780,7 +2812,7 @@ static bm_status vol_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                           const bm_dg_volume_params *p, int stats,
                           id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = vol_shape(c, p->p, &L);
     if (st != BM_OK) return st;
@@ -2847,7 +2879,7 @@ static bm_status filt_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                            const filt_args *a, const bm_dg_filter_params *p,
                            int stats, id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = filt_shape(c, p->p, &L);
     if (st != BM_OK) return st;
@@ -2951,7 +2983,7 @@ static bm_status ac_rhs_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                              const bm_dg_acoustic_params *p, int stats,
                              id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = ac_shape(c, p->mesh.p, &L);
     if (st != BM_OK) return st;
@@ -3005,7 +3037,7 @@ static bm_status ac_step_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                               const bm_dg_acoustic_params *p, int stats,
                               id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = ac_shape(c, p->mesh.p, &L);
     if (st != BM_OK) return st;
@@ -3122,7 +3154,7 @@ static bm_status eu_rhs_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                              const eu_args *a, const bm_dg_euler_params *p,
                              int stats, id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = eu_shape(c, p->mesh.p, &L);
     if (st != BM_OK) return st;
@@ -3166,7 +3198,7 @@ static bm_status eu_step_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                               const bm_dg_euler_params *p, int stats,
                               id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = eu_shape(c, p->mesh.p, &L);
     if (st != BM_OK) return st;
@@ -3296,7 +3328,7 @@ static bm_status sipg_core(bm_gpu_dg *ctx, id<MTLCommandBuffer> cb,
                            const bm_dg_sipg_params *p, int stats,
                            id<MTLBuffer> sum, size_t so, int raw)
 {
-    dg_gpu_cache *c = ctx->cache;
+    dg_gpu_cache *c = lazy_cache_get(ctx);
     dg_launch L;
     bm_status st = sipg_shape(c, p->mesh.p, &L);
     if (st != BM_OK) return st;
@@ -3666,7 +3698,7 @@ bm_status bm_gpu_dg_volume_rhs_f32(bm_gpu_dg *ctx, uint32_t n_elem,
             return bm_cpu_dg_volume_rhs_f32(n_elem, fptr_at(a.u), fptr_at(a.g),
                                             fptr_wat(a.r), p, info);
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = vol_shape(c, p->p, &L);
         if (st != BM_OK) return st;
@@ -3752,7 +3784,7 @@ bm_status bm_gpu_dg_modal_filter_f32(bm_gpu_dg *ctx, uint32_t n_elem,
                                               fptr_wat(a.out),
                                               fptr_wat(a.sensor), p, info);
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = filt_shape(c, p->p, &L);
         if (st != BM_OK) return st;
@@ -3872,7 +3904,7 @@ bm_status bm_gpu_dg_acoustic_rhs_f32(bm_gpu_dg *ctx, void *q_buf,
                                               fptr_at(a.g), fptr_wat(a.rhs),
                                               p, info);
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = ac_shape(c, p->mesh.p, &L);
         if (st != BM_OK) return st;
@@ -3965,7 +3997,7 @@ bm_status bm_gpu_dg_acoustic_step_f32(bm_gpu_dg *ctx, void *q_buf,
             solo_end(ctx, eff, SV_AC, key, PLAN_CPU, t0, st);
             return st;
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = ac_shape(c, p->mesh.p, &L);
         if (st != BM_OK) return st;
@@ -4067,7 +4099,7 @@ bm_status bm_gpu_dg_euler_rhs_f32(bm_gpu_dg *ctx, void *u_buf, void *geom_buf,
             return bm_cpu_dg_euler_rhs_f32(fptr_at(a.u), fptr_at(a.g),
                                            fptr_wat(a.rhs), p, info);
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = eu_shape(c, p->mesh.p, &L);
         if (st != BM_OK) return st;
@@ -4170,7 +4202,7 @@ bm_status bm_gpu_dg_euler_step_f32(bm_gpu_dg *ctx, void *u_buf, void *geom_buf,
             solo_end(ctx, eff, SV_EU, key, PLAN_CPU, t0, st);
             return st;
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = eu_shape(c, p->mesh.p, &L);
         if (st != BM_OK) return st;
@@ -4260,7 +4292,7 @@ bm_status bm_gpu_dg_sipg_solve_f32(bm_gpu_dg *ctx, void *kappa_buf,
             solo_end(ctx, eff, SV_SIPG, key, PLAN_CPU, t0, st);
             return st;
         }
-        dg_gpu_cache *c = ctx->cache;
+        dg_gpu_cache *c = lazy_cache_get(ctx);
         dg_launch L;
         st = sipg_shape(c, p->mesh.p, &L);
         if (st != BM_OK) return st;
@@ -4337,6 +4369,7 @@ bm_status bm_gpu_dg_volume_rhs_f32_encode(
     void *geom_buf, size_t geom_off, void *r_buf, size_t r_off,
     void *summary_buf, size_t summary_off, const bm_dg_volume_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_dg_volume_params_check(p);
     if (st != BM_OK) return st;
@@ -4357,7 +4390,7 @@ bm_status bm_gpu_dg_volume_rhs_f32_encode(
         st = vol_validate(n_elem, &a, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = vol_shape(ctx->cache, p->p, &L);
+        st = vol_shape(lazy_cache_get(ctx), p->p, &L);
         if (st != BM_OK) return st;
         dg_need need;
         need_base(&need);
@@ -4372,6 +4405,7 @@ bm_status bm_gpu_dg_modal_filter_f32_encode(
     void *out_buf, size_t out_off, void *sensor_buf, size_t sensor_off,
     void *summary_buf, size_t summary_off, const bm_dg_filter_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_dg_filter_params_check(p);
     if (st != BM_OK) return st;
@@ -4391,7 +4425,7 @@ bm_status bm_gpu_dg_modal_filter_f32_encode(
         st = filt_validate(n_elem, &a, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = filt_shape(ctx->cache, p->p, &L);
+        st = filt_shape(lazy_cache_get(ctx), p->p, &L);
         if (st != BM_OK) return st;
         dg_need need;
         need_base(&need);
@@ -4407,6 +4441,7 @@ bm_status bm_gpu_dg_acoustic_rhs_f32_encode(
     size_t rhs_off, void *summary_buf, size_t summary_off,
     const bm_dg_acoustic_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = p == NULL ? BM_ERR_ARG : ac_sizes(p, 1);
     if (st != BM_OK) return st;
@@ -4418,7 +4453,7 @@ bm_status bm_gpu_dg_acoustic_rhs_f32_encode(
         st = ac_validate(&a, 1, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = ac_shape(ctx->cache, p->mesh.p, &L);
+        st = ac_shape(lazy_cache_get(ctx), p->mesh.p, &L);
         if (st != BM_OK) return st;
         const uint32_t ne = (uint32_t)elems_of(&p->mesh);
         dg_need need;
@@ -4434,6 +4469,7 @@ bm_status bm_gpu_dg_acoustic_step_f32_encode(
     size_t mat_off, void *geom_buf, size_t geom_off, void *summary_buf,
     size_t summary_off, const bm_dg_acoustic_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = p == NULL ? BM_ERR_ARG : ac_sizes(p, 0);
     if (st != BM_OK) return st;
@@ -4445,10 +4481,10 @@ bm_status bm_gpu_dg_acoustic_step_f32_encode(
         st = ac_validate(&a, 0, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = ac_shape(ctx->cache, p->mesh.p, &L);
+        st = ac_shape(lazy_cache_get(ctx), p->mesh.p, &L);
         if (st != BM_OK) return st;
         dg_need need;
-        need_ac_steps(ctx->cache, &need, p, 0);
+        need_ac_steps(lazy_cache_get(ctx), &need, p, 0);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmDgScratch *sc) {
             return ac_step_core(ctx, cb, sc, &a, p, 0, sum.b, sum.off, 0);
         });
@@ -4460,6 +4496,7 @@ bm_status bm_gpu_dg_euler_rhs_f32_encode(
     size_t geom_off, void *rhs_buf, size_t rhs_off, void *summary_buf,
     size_t summary_off, const bm_dg_euler_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = p == NULL ? BM_ERR_ARG : eu_sizes(p, 1);
     if (st != BM_OK) return st;
@@ -4471,7 +4508,7 @@ bm_status bm_gpu_dg_euler_rhs_f32_encode(
         st = eu_validate(&a, 1, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = eu_shape(ctx->cache, p->mesh.p, &L);
+        st = eu_shape(lazy_cache_get(ctx), p->mesh.p, &L);
         if (st != BM_OK) return st;
         const uint32_t ne = (uint32_t)elems_of(&p->mesh);
         dg_need need;
@@ -4487,6 +4524,7 @@ bm_status bm_gpu_dg_euler_step_f32_encode(
     size_t geom_off, void *summary_buf, size_t summary_off,
     const bm_dg_euler_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = p == NULL ? BM_ERR_ARG : eu_sizes(p, 0);
     if (st != BM_OK) return st;
@@ -4498,10 +4536,10 @@ bm_status bm_gpu_dg_euler_step_f32_encode(
         st = eu_validate(&a, 0, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = eu_shape(ctx->cache, p->mesh.p, &L);
+        st = eu_shape(lazy_cache_get(ctx), p->mesh.p, &L);
         if (st != BM_OK) return st;
         dg_need need;
-        need_eu_steps(ctx->cache, &need, p, 0);
+        need_eu_steps(lazy_cache_get(ctx), &need, p, 0);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmDgScratch *sc) {
             return eu_step_core(ctx, cb, sc, &a, p, 0, sum.b, sum.off, 0);
         });
@@ -4513,6 +4551,7 @@ bm_status bm_gpu_dg_sipg_solve_f32_encode(
     void *f_buf, size_t f_off, void *u_buf, size_t u_off, void *summary_buf,
     size_t summary_off, const bm_dg_sipg_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_dg_sipg_params_check(p);
     if (st != BM_OK) return st;
@@ -4524,10 +4563,10 @@ bm_status bm_gpu_dg_sipg_solve_f32_encode(
         st = sipg_validate(&a, sum);
         if (st != BM_OK) return st;
         dg_launch L;
-        st = sipg_shape(ctx->cache, p->mesh.p, &L);
+        st = sipg_shape(lazy_cache_get(ctx), p->mesh.p, &L);
         if (st != BM_OK) return st;
         dg_need need;
-        need_sipg(ctx->cache, &need, p, 0);
+        need_sipg(lazy_cache_get(ctx), &need, p, 0);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmDgScratch *sc) {
             return sipg_core(ctx, cb, sc, &a, p, 0, sum.b, sum.off, 0);
         });

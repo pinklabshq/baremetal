@@ -1649,6 +1649,32 @@ struct bm_gpu_nbody {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_nbody_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static nbody_gpu_cache *lazy_cache_build(bm_gpu_nbody *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    nbody_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_nbody_build_lock);
+    if (c->cache == NULL) {
+        nbody_gpu_cache *built = get_nbody_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    nbody_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_nbody_build_lock);
+    return out;
+}
+
+static nbody_gpu_cache *lazy_cache_get(const bm_gpu_nbody *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_nbody *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_nbody *eng, id<MTLCommandBuffer> cb,
                                  uint64_t sig)
 {
@@ -1949,10 +1975,6 @@ bm_status bm_gpu_nbody_create(void *device, void *queue, bm_nbody_mode mode,
             return BM_ERR_ARG;
         }
 
-        nbody_gpu_cache *cache = get_nbody_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         id<MTLBuffer> dummy =
@@ -1974,10 +1996,18 @@ bm_status bm_gpu_nbody_create(void *device, void *queue, bm_nbody_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->mode = mode;
-        eng->cache = cache;
         eng->dummy_buf = dummy;
         eng->encode_pool = pool;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_NBODY_CPU && mode != BM_NBODY_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_nbody_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2043,7 +2073,7 @@ static void encode_direct_dispatch(
     if (cnt == 0u) {
         return;
     }
-    nbody_gpu_cache *c = eng->cache;
+    nbody_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> vin = vel_in != nil ? vel_in : eng->dummy_buf;
     size_t voff = vel_in != nil ? vel_in_off : 0u;
     id<MTLBuffer> pout = pos_out != nil ? pos_out : eng->dummy_buf;
@@ -2108,7 +2138,7 @@ static void encode_lj_build(bm_gpu_nbody *eng, id<MTLComputeCommandEncoder> enc,
                             size_t pos_in_off, id<MTLBuffer> sc_buf,
                             const lj_scratch_layout *lay)
 {
-    nbody_gpu_cache *c = eng->cache;
+    nbody_gpu_cache *c = lazy_cache_get(eng);
     uint32_t tg_z = clamp_tg(c->lj_zero_counts, 256u);
     [enc setComputePipelineState:c->lj_zero_counts];
     [enc setBuffer:sc_buf offset:lay->off_cell_count atIndex:0];
@@ -2318,6 +2348,7 @@ bm_status bm_gpu_nbody_verlet_steps_encode(
     void *vel_out_buf, size_t vel_out_off, void *acc_out_buf,
     size_t acc_out_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) {
         return BM_ERR_ARG;
     }
@@ -2406,7 +2437,7 @@ bm_status bm_gpu_nbody_verlet_steps_encode(
 
         // Initial kick-drift: (pos_in, vel_in) -> (pos_1, vel_half_0) in slot 0
         if (ai != nil) {
-            id<MTLComputePipelineState> kpso = eng->cache->verlet_kick_drift;
+            id<MTLComputePipelineState> kpso = lazy_cache_get(eng)->verlet_kick_drift;
             uint32_t ktg = clamp_tg(kpso, 256u);
             [enc setComputePipelineState:kpso];
             [enc setBuffer:pi offset:pos_in_off atIndex:0];
@@ -2463,6 +2494,7 @@ bm_status bm_gpu_nbody_lj_forces_encode(
     void *pos_mass_buf, size_t pos_mass_off, void *force_pot_buf,
     size_t force_pot_off, void *thermo_buf, size_t thermo_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) {
         return BM_ERR_ARG;
     }
@@ -2531,7 +2563,7 @@ bm_status bm_gpu_nbody_lj_forces_encode(
         uint32_t tg_lj = fill_lj_force_params(desc, nx, ny, nz, 0u, desc->n, 0u,
                                               tb != nil ? 1u : 0u, &fp);
 
-        [enc setComputePipelineState:eng->cache->lj_force_eval];
+        [enc setComputePipelineState:lazy_cache_get(eng)->lj_force_eval];
         [enc setBuffer:sc.privBuf offset:lay.off_spos atIndex:0];
         [enc setBuffer:sc.privBuf offset:lay.off_sorig atIndex:1];
         [enc setBuffer:sc.privBuf offset:lay.off_cell_start atIndex:2];
@@ -2543,7 +2575,7 @@ bm_status bm_gpu_nbody_lj_forces_encode(
             threadsPerThreadgroup:MTLSizeMake(tg_lj, 1u, 1u)];
 
         if (tb != nil) {
-            [enc setComputePipelineState:eng->cache->lj_thermo_reduce];
+            [enc setComputePipelineState:lazy_cache_get(eng)->lj_thermo_reduce];
             [enc setBuffer:sc.privBuf offset:lay.off_tg_thermo atIndex:0];
             [enc setBuffer:tb offset:thermo_off atIndex:1];
             [enc setBytes:&fp length:sizeof fp atIndex:2];
@@ -2568,6 +2600,7 @@ bm_status bm_gpu_nbody_lj_verlet_steps_encode(
     void *vel_out_buf, size_t vel_out_off, void *force_out_buf,
     size_t force_out_off, void *thermo_buf, size_t thermo_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) {
         return BM_ERR_ARG;
     }
@@ -2647,7 +2680,7 @@ bm_status bm_gpu_nbody_lj_verlet_steps_encode(
             return BM_ERR_METAL;
         }
 
-        nbody_gpu_cache *c = eng->cache;
+        nbody_gpu_cache *c = lazy_cache_get(eng);
         float half_skin = 0.5f * desc->skin;
         gpu_lj_grid_params gp = {
             .n = desc->lj.n,
@@ -2810,6 +2843,7 @@ bm_status bm_gpu_nbody_kde_encode(bm_gpu_nbody *eng, void *command_buffer,
                                   void *pos_mass_buf, size_t pos_mass_off,
                                   void *rho_out_buf, size_t rho_out_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) {
         return BM_ERR_ARG;
     }
@@ -2846,7 +2880,7 @@ bm_status bm_gpu_nbody_kde_encode(bm_gpu_nbody *eng, void *command_buffer,
                 .inv_h2 = inv_h * inv_h,
                 .norm = norm,
             };
-            id<MTLComputePipelineState> pso = eng->cache->kde_direct_t64_r4;
+            id<MTLComputePipelineState> pso = lazy_cache_get(eng)->kde_direct_t64_r4;
             uint32_t ntg = (desc->n + 255u) / 256u;
             [enc setComputePipelineState:pso];
             [enc setBuffer:pb offset:pos_mass_off atIndex:0];
@@ -2914,7 +2948,7 @@ bm_status bm_gpu_nbody_kde_encode(bm_gpu_nbody *eng, void *command_buffer,
             .inv_h2 = inv_h * inv_h,
             .norm = norm,
         };
-        id<MTLComputePipelineState> pso = eng->cache->kde_cell_eval;
+        id<MTLComputePipelineState> pso = lazy_cache_get(eng)->kde_cell_eval;
         uint32_t tg = clamp_tg(pso, 256u);
         [enc setComputePipelineState:pso];
         [enc setBuffer:sc.privBuf offset:lay.off_spos atIndex:0];
@@ -3475,7 +3509,7 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
                                                   0u, thermo_out != NULL ? 1u : 0u,
                                                   &fp);
 
-            [enc setComputePipelineState:eng->cache->lj_force_eval];
+            [enc setComputePipelineState:lazy_cache_get(eng)->lj_force_eval];
             [enc setBuffer:eng->exec_scratch.privBuf
                     offset:lay.off_spos
                    atIndex:0];
@@ -3586,7 +3620,7 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
         uint64_t sig_build = ++eng->signal;
         [cb1 encodeSignalEvent:eng->event value:sig_build];
 
-        [enc2 setComputePipelineState:eng->cache->lj_force_eval];
+        [enc2 setComputePipelineState:lazy_cache_get(eng)->lj_force_eval];
         [enc2 setBuffer:eng->shared_buf offset:lay.off_spos atIndex:0];
         [enc2 setBuffer:eng->shared_buf offset:lay.off_sorig atIndex:1];
         [enc2 setBuffer:eng->shared_buf offset:lay.off_cell_start atIndex:2];
@@ -4010,7 +4044,7 @@ bm_status bm_gpu_nbody_kde(bm_gpu_nbody *eng, const bm_nbody_kde_desc *desc,
                 .inv_h2 = inv_h * inv_h,
                 .norm = norm,
             };
-            id<MTLComputePipelineState> pso = eng->cache->kde_direct_t64_r4;
+            id<MTLComputePipelineState> pso = lazy_cache_get(eng)->kde_direct_t64_r4;
             uint32_t ntg = (g_n + 255u) / 256u;
             [enc setComputePipelineState:pso];
             [enc setBuffer:pb offset:0u atIndex:0];
@@ -4125,7 +4159,7 @@ bm_status bm_gpu_nbody_kde(bm_gpu_nbody *eng, const bm_nbody_kde_desc *desc,
             .inv_h2 = inv_h * inv_h,
             .norm = norm,
         };
-        id<MTLComputePipelineState> pso = eng->cache->kde_cell_eval;
+        id<MTLComputePipelineState> pso = lazy_cache_get(eng)->kde_cell_eval;
         uint32_t tg = clamp_tg(pso, 256u);
         [enc setComputePipelineState:pso];
         [enc setBuffer:eng->shared_buf offset:off_spos atIndex:0];

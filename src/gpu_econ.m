@@ -6345,6 +6345,32 @@ struct bm_gpu_econ {
     uint32_t next_evict[ECONOP_COUNT];
 };
 
+static pthread_mutex_t g_econ_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static econ_gpu_cache *lazy_cache_build(bm_gpu_econ *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    econ_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_econ_build_lock);
+    if (c->cache == NULL) {
+        econ_gpu_cache *built = get_econ_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    econ_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_econ_build_lock);
+    return out;
+}
+
+static econ_gpu_cache *lazy_cache_get(const bm_gpu_econ *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_econ *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t econ_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                       uint64_t c, uint64_t d)
 {
@@ -6574,8 +6600,6 @@ bm_status bm_gpu_econ_create(void *device, void *queue, bm_econ_mode mode,
         set_msg(message, message_size, "command queue device mismatch");
         return BM_ERR_ARG;
     }
-    econ_gpu_cache *cache = get_econ_gpu_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmEconScratchPool *pool = [[BmEconScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "failed to allocate scratch pool");
@@ -6588,11 +6612,19 @@ bm_status bm_gpu_econ_create(void *device, void *queue, bm_econ_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_ECON_CPU && mode != BM_ECON_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_econ_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -6707,6 +6739,7 @@ static bm_status vfi_encode_range(
     bm_econ_buf policy_c_out, bm_econ_buf resid_out, bm_econ_buf summary,
     const bm_econ_vfi_params *params, uint32_t b0, uint32_t b1, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, nk = params->n_k, nz = params->n_z;
     size_t nzk = (size_t)nz * nk;
     int use_sram = (nk <= 512u && nz <= 8u);
@@ -6725,7 +6758,7 @@ static bm_status vfi_encode_range(
     need.sh[SH_STAT] = sizeof(EconStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const econ_gpu_cache *c = ctx->cache;
+    const econ_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sram ? K_VFI_SRAM : K_VFI_GEN;
     uint32_t solve_tg = use_sram ? 256u : 128u;
     if (!pso_fits(c, K_VFI_VAL, 256u) || !pso_fits_sg32(c, k_solve, solve_tg) ||
@@ -7103,6 +7136,7 @@ static bm_status egm_encode_range(
     bm_econ_buf a_prime_out, bm_econ_buf euler_err_out, bm_econ_buf summary,
     const bm_econ_egm_params *params, uint32_t b0, uint32_t b1, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, na = params->n_a, nz = params->n_z;
     size_t nza = (size_t)nz * na;
     int use_sram = (na <= 512u && nz <= 8u);
@@ -7121,7 +7155,7 @@ static bm_status egm_encode_range(
     need.sh[SH_STAT] = sizeof(EconStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const econ_gpu_cache *c = ctx->cache;
+    const econ_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sram ? K_EGM_SRAM : K_EGM_GEN;
     uint32_t solve_tg = use_sram ? 256u : 128u;
     if (!pso_fits(c, K_EGM_VAL, 256u) || !pso_fits_sg32(c, k_solve, solve_tg) ||
@@ -7509,6 +7543,7 @@ static bm_status aiyagari_encode_range(
     const bm_econ_aiyagari_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, na = params->n_a, nz = params->n_z;
     size_t nza = (size_t)nz * na;
     int eq_mode = (params->mode == BM_ECON_AIYAGARI_EQUILIBRIUM);
@@ -7526,7 +7561,7 @@ static bm_status aiyagari_encode_range(
     need.sh[SH_STAT] = sizeof(EconStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const econ_gpu_cache *c = ctx->cache;
+    const econ_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sram ? K_AIY_SRAM : K_AIY_GEN;
     uint32_t solve_tg = use_sram ? 256u : 128u;
     if (!pso_fits(c, K_AIY_VAL, 256u) || !pso_fits_sg32(c, k_solve, solve_tg) ||
@@ -7927,6 +7962,7 @@ static bm_status dsge_encode_range(
     const bm_econ_dsge_qz_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_vars;
     size_t n2 = (size_t)N * N;
     size_t sg20_slot = 4u * n2 + (size_t)N * (size_t)params->n_shocks + 32u;
@@ -7943,7 +7979,7 @@ static bm_status dsge_encode_range(
     need.sh[SH_STAT] = sizeof(EconStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const econ_gpu_cache *c = ctx->cache;
+    const econ_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sg20 ? K_DSGE_QZ_SG20 : K_DSGE_QZ_SG32;
     uint32_t tg_sz = use_sg20 ? 128u : 32u;
     if (!pso_fits(c, K_DSGE_VAL, 256u) || !pso_fits_sg32(c, k_solve, tg_sz) ||
@@ -8316,6 +8352,7 @@ static bm_status mfg_encode_range(
     const bm_econ_mfg_hjb_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, na = params->n_a, nz = params->n_z;
     size_t nza = (size_t)nz * na;
     int use_sram = (na <= 512u && nz <= 4u);
@@ -8345,7 +8382,7 @@ static bm_status mfg_encode_range(
     need.sh[SH_STAT] = sizeof(EconStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const econ_gpu_cache *c = ctx->cache;
+    const econ_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_MFG_VAL, 256u) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -8745,6 +8782,7 @@ static bm_status walras_encode_range(
     const bm_econ_walras_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_goods, H = params->n_households;
     int use_sg32 = (N <= 32u);
 
@@ -8759,7 +8797,7 @@ static bm_status walras_encode_range(
     need.sh[SH_STAT] = sizeof(EconStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const econ_gpu_cache *c = ctx->cache;
+    const econ_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sg32 ? K_WAL_SG32 : K_WAL_GEN;
     if (!pso_fits(c, K_WAL_VAL, 256u) || !pso_fits_sg32(c, k_solve, 128u) ||
         !pso_fits(c, K_SUMMARY_F32, 256u)) {

@@ -3264,6 +3264,32 @@ struct bm_gpu_vision {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_vision_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static vision_gpu_cache *lazy_cache_build(bm_gpu_vision *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    vision_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_vision_build_lock);
+    if (c->cache == NULL) {
+        vision_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    vision_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_vision_build_lock);
+    return out;
+}
+
+static vision_gpu_cache *lazy_cache_get(const bm_gpu_vision *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_vision *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_vision *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + VISION_GPU_SPIN_TIMEOUT_NS;
@@ -3477,8 +3503,6 @@ bm_status bm_gpu_vision_create(void *device, void *queue, bm_vision_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        vision_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         bm_gpu_vision *eng = (bm_gpu_vision *)calloc(1u, sizeof *eng);
         if (eng == NULL) {
             set_msg(message, message_size, "out of memory for bm_gpu_vision");
@@ -3489,7 +3513,6 @@ bm_status bm_gpu_vision_create(void *device, void *queue, bm_vision_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = [[BmVisionScratch alloc] init];
         eng->encode_pool = [[BmVisionScratchPool alloc] init];
         eng->user_split_frac = 0.0f;
@@ -3505,6 +3528,15 @@ bm_status bm_gpu_vision_create(void *device, void *queue, bm_vision_mode mode,
             return BM_ERR_MEMORY;
         }
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_VISION_CPU && mode != BM_VISION_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_vision_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3676,7 +3708,8 @@ static bm_status encode_lk_pyr_only_impl(
     const bm_vision_lk_desc *desc, id<MTLBuffer> i0_b, size_t i0_off,
     id<MTLBuffer> i1_b, size_t i1_off, int shared_pyr)
 {
-    bm_status st = check_lk_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_lk_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const size_t ex_b =
         pyr_extra_floats(desc->width, desc->height, desc->pyr_levels) *
@@ -3698,7 +3731,7 @@ static bm_status encode_lk_pyr_only_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    vision_gpu_cache *c = eng->cache;
+    vision_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[VIS_SC_SH_STATE];
     enc_zero_u32(enc, c, st_b, 0u,
                  (uint32_t)(sizeof(gpu_vision_state) / sizeof(uint32_t)));
@@ -3726,7 +3759,8 @@ static bm_status encode_lk_impl(
     size_t err_off, id<MTLBuffer> sum_b, size_t sum_off, uint32_t p_start,
     uint32_t p_end, int prebuilt_shared_pyr, int need_err_stats)
 {
-    bm_status st = check_lk_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_lk_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const size_t ex_b =
         pyr_extra_floats(desc->width, desc->height, desc->pyr_levels) *
@@ -3746,7 +3780,7 @@ static bm_status encode_lk_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    vision_gpu_cache *c = eng->cache;
+    vision_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[VIS_SC_SH_STATE];
     id<MTLBuffer> p0 = prebuilt_shared_pyr ? sc->_sh[VIS_SC_SH_PYR0]
                                            : sc->_priv[VIS_SC_A0];
@@ -3854,7 +3888,8 @@ static bm_status encode_tvl1_impl(
     id<MTLBuffer> fv_b, size_t fv_off, id<MTLBuffer> sum_b, size_t sum_off,
     uint32_t b_start, uint32_t b_end, int need_stats)
 {
-    bm_status st = check_tvl1_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_tvl1_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t w0 = desc->width, h0 = desc->height;
     const size_t hw = (size_t)w0 * h0;
@@ -3876,7 +3911,7 @@ static bm_status encode_tvl1_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    vision_gpu_cache *c = eng->cache;
+    vision_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[VIS_SC_SH_STATE];
     enc_zero_u32(enc, c, st_b, 0u,
                  (uint32_t)(sizeof(gpu_vision_state) / sizeof(uint32_t)));
@@ -4051,7 +4086,8 @@ static bm_status encode_sgm_impl(
     id<MTLBuffer> sum_b, size_t sum_off, uint32_t b_start, uint32_t b_end,
     int need_stats)
 {
-    bm_status st = check_sgm_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_sgm_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t w = desc->width, h = desc->height;
     const uint32_t d = desc->num_disparities;
@@ -4082,7 +4118,7 @@ static bm_status encode_sgm_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    vision_gpu_cache *c = eng->cache;
+    vision_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[VIS_SC_SH_STATE];
     enc_zero_u32(enc, c, st_b, 0u,
                  (uint32_t)(sizeof(gpu_vision_state) / sizeof(uint32_t)));
@@ -4206,7 +4242,8 @@ static bm_status encode_ransac_impl(
     size_t mod_off, id<MTLBuffer> mask_b, size_t mask_off, id<MTLBuffer> sum_b,
     size_t sum_off, uint32_t h_start, uint32_t h_end, int run_lm_and_fin)
 {
-    bm_status st = check_ransac_psos(eng->cache);
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    bm_status st = check_ransac_psos(lazy_cache_get(eng));
     if (st != BM_OK) return st;
     const uint32_t n_hyps = h_end - h_start;
     const uint32_t is_7pt =
@@ -4244,7 +4281,7 @@ static bm_status encode_ransac_impl(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    vision_gpu_cache *c = eng->cache;
+    vision_gpu_cache *c = lazy_cache_get(eng);
     id<MTLBuffer> st_b = sc->_sh[VIS_SC_SH_STATE];
     enc_zero_u32(enc, c, st_b, 0u,
                  (uint32_t)(sizeof(gpu_ransac_state) / sizeof(uint32_t)));

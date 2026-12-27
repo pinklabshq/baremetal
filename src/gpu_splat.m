@@ -1648,6 +1648,32 @@ struct bm_gpu_splat {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_splat_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static splat_gpu_cache *lazy_cache_build(bm_gpu_splat *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    splat_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_splat_build_lock);
+    if (c->cache == NULL) {
+        splat_gpu_cache *built = get_splat_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    splat_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_splat_build_lock);
+    return out;
+}
+
+static splat_gpu_cache *lazy_cache_get(const bm_gpu_splat *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_splat *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_splat *eng, id<MTLCommandBuffer> cb,
                                  uint64_t sig)
 {
@@ -1954,10 +1980,6 @@ bm_status bm_gpu_splat_create(void *device, void *queue, bm_splat_mode mode,
         }
     }
 
-    splat_gpu_cache *cache = get_splat_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
 
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     id<MTLBuffer> ro_dummy =
@@ -1983,12 +2005,20 @@ bm_status bm_gpu_splat_create(void *device, void *queue, bm_splat_mode mode,
     eng->signal = 0ull;
     eng->mode = mode;
     eng->pinned_split = 0.0f;
-    eng->cache = cache;
     eng->encode_pool = epool;
     eng->ro_dummy_buf = ro_dummy;
     eng->shared_small = ssmall;
     pthread_mutex_init(&eng->lock, NULL);
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SPLAT_CPU && mode != BM_SPLAT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_splat_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -2378,10 +2408,11 @@ static bm_status encode_project_into(
     const bm_splat_project_desc *desc, const bm_splat_project_gpu_bufs *b,
     uint32_t g_start, uint32_t g_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (g_start >= g_end) return BM_OK;
     id<MTLComputePipelineState> pso =
-        (desc->sh_degree == 3u) ? eng->cache->project_sh3
-                                : eng->cache->project_gen;
+        (desc->sh_degree == 3u) ? lazy_cache_get(eng)->project_sh3
+                                : lazy_cache_get(eng)->project_gen;
     uint32_t max_tg = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
     if (max_tg == 0u) return BM_ERR_UNSUPPORTED;
     uint32_t tg = 256u;
@@ -2455,16 +2486,16 @@ static bm_status encode_project_into(
 
 static bm_status check_bin_sort_psos(bm_gpu_splat *eng)
 {
-    if (!pso_supports_tg(eng->cache->scan_local_u32, 256u) ||
-        !pso_supports_tg(eng->cache->scan_chunks_u32, 256u) ||
-        !pso_supports_tg(eng->cache->scan_global_u32, 256u) ||
-        !pso_supports_tg(eng->cache->emit_isects, 256u) ||
-        !pso_supports_tg(eng->cache->rkv64_hist, 256u) ||
-        !pso_supports_tg(eng->cache->rkv64_scan_chunks, 256u) ||
-        !pso_supports_tg(eng->cache->rkv64_scan_global, 256u) ||
-        !pso_supports_tg(eng->cache->rkv64_scatter, 256u) ||
-        !pso_supports_tg(eng->cache->zero_ranges, 256u) ||
-        !pso_supports_tg(eng->cache->extract_ranges, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->scan_local_u32, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_chunks_u32, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_global_u32, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->emit_isects, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv64_hist, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv64_scan_chunks, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv64_scan_global, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv64_scatter, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->zero_ranges, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->extract_ranges, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
     return BM_OK;
@@ -2504,7 +2535,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
     };
 
     // 1. Always zero tile_ranges so empty / overflow scenes stay clean.
-    [enc setComputePipelineState:eng->cache->zero_ranges];
+    [enc setComputePipelineState:lazy_cache_get(eng)->zero_ranges];
     [enc setBytes:&bp length:sizeof bp atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)b->tile_ranges
             offset:b->tile_ranges_off
@@ -2513,7 +2544,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     // 2. Two-level exclusive scan of tiles_touched -> offsets + total M.
-    [enc setComputePipelineState:eng->cache->scan_local_u32];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_local_u32];
     [enc setBytes:&bp length:sizeof bp atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)b->tiles_touched
             offset:b->tiles_touched_off
@@ -2527,7 +2558,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
     [enc dispatchThreadgroups:MTLSizeMake(lay->scan_tiles, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:eng->cache->scan_chunks_u32];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_chunks_u32];
     [enc setBytes:&bp length:sizeof bp atIndex:0];
     [enc setBuffer:scratch_buf
             offset:scratch_base + lay->off_tile_sums
@@ -2538,7 +2569,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
     [enc dispatchThreadgroups:MTLSizeMake(lay->scan_chunks, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:eng->cache->scan_global_u32];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_global_u32];
     [enc setBytes:&bp length:sizeof bp atIndex:0];
     [enc setBuffer:scratch_buf
             offset:scratch_base + lay->off_chunk_sums
@@ -2552,7 +2583,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
     }
 
     // 3. Emit (key, val) pairs into scratch (k_a, v_a).
-    [enc setComputePipelineState:eng->cache->emit_isects];
+    [enc setComputePipelineState:lazy_cache_get(eng)->emit_isects];
     [enc setBytes:&bp length:sizeof bp atIndex:0];
     [enc setBuffer:ic_b offset:ic_o atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)b->depths
@@ -2616,7 +2647,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
         id<MTLBuffer> dst_vb = is_last ? final_vb : alt_vb;
         size_t dst_vo = is_last ? final_vo : alt_vo;
 
-        [enc setComputePipelineState:eng->cache->rkv64_hist];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv64_hist];
         [enc setBytes:&bp length:sizeof bp atIndex:0];
         [enc setBuffer:ic_b offset:ic_o atIndex:1];
         [enc setBuffer:cur_kb offset:cur_ko atIndex:2];
@@ -2626,7 +2657,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_tiles, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-        [enc setComputePipelineState:eng->cache->rkv64_scan_chunks];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv64_scan_chunks];
         [enc setBytes:&bp length:sizeof bp atIndex:0];
         [enc setBuffer:ic_b offset:ic_o atIndex:1];
         [enc setBuffer:scratch_buf
@@ -2638,7 +2669,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_chunks, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-        [enc setComputePipelineState:eng->cache->rkv64_scan_global];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv64_scan_global];
         [enc setBytes:&bp length:sizeof bp atIndex:0];
         [enc setBuffer:ic_b offset:ic_o atIndex:1];
         [enc setBuffer:scratch_buf
@@ -2647,7 +2678,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-        [enc setComputePipelineState:eng->cache->rkv64_scatter];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv64_scatter];
         [enc setBytes:&bp length:sizeof bp atIndex:0];
         [enc setBuffer:ic_b offset:ic_o atIndex:1];
         [enc setBuffer:cur_kb offset:cur_ko atIndex:2];
@@ -2679,7 +2710,7 @@ static void encode_bin_sort_into(bm_gpu_splat *eng,
     }
 
     // 5. Extract exact [start, end) tile ranges from final sorted keys.
-    [enc setComputePipelineState:eng->cache->extract_ranges];
+    [enc setComputePipelineState:lazy_cache_get(eng)->extract_ranges];
     [enc setBytes:&bp length:sizeof bp atIndex:0];
     [enc setBuffer:ic_b offset:ic_o atIndex:1];
     [enc setBuffer:cur_kb offset:cur_ko atIndex:2];
@@ -2697,8 +2728,9 @@ static bm_status encode_raster_fwd_into(
     id<MTLBuffer> sink_buf, size_t sink_T_off, size_t sink_nc_off,
     uint32_t ty_start, uint32_t ty_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (ty_start >= ty_end) return BM_OK;
-    if (!pso_supports_tg(eng->cache->raster_fwd, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->raster_fwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint32_t gx = bm_splat_grid_x(desc->width);
@@ -2729,7 +2761,7 @@ static bm_status encode_raster_fwd_into(
                              : sink_buf;
     size_t nc_o = (b->n_contrib != NULL) ? b->n_contrib_off : sink_nc_off;
 
-    [enc setComputePipelineState:eng->cache->raster_fwd];
+    [enc setComputePipelineState:lazy_cache_get(eng)->raster_fwd];
     [enc setBytes:&rp length:sizeof rp atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)b->mean2d
             offset:b->mean2d_off
@@ -2762,14 +2794,15 @@ static bm_status encode_raster_bwd_into(
     const bm_splat_raster_desc *desc, const bm_splat_raster_bwd_gpu_bufs *b,
     uint32_t ty_start, uint32_t ty_end)
 {
-    if (!pso_supports_tg(eng->cache->zero_bwd_grads, 256u) ||
-        !pso_supports_tg(eng->cache->raster_bwd, 256u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->zero_bwd_grads, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->raster_bwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
     // 1. Always zero gradient outputs internally before accumulating.
     uint32_t n_g = desc->n_gaussians;
-    [enc setComputePipelineState:eng->cache->zero_bwd_grads];
+    [enc setComputePipelineState:lazy_cache_get(eng)->zero_bwd_grads];
     [enc setBytes:&n_g length:sizeof n_g atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)b->d_rgb
             offset:b->d_rgb_off
@@ -2806,7 +2839,7 @@ static bm_status encode_raster_bwd_into(
         .bg_b = desc->bg_rgb[2],
     };
 
-    [enc setComputePipelineState:eng->cache->raster_bwd];
+    [enc setComputePipelineState:lazy_cache_get(eng)->raster_bwd];
     [enc setBytes:&rp length:sizeof rp atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)b->mean2d
             offset:b->mean2d_off
@@ -2861,6 +2894,7 @@ bm_status bm_gpu_splat_project_f32_encode(
     const bm_splat_project_desc *desc,
     const bm_splat_project_gpu_bufs *bufs)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) return BM_ERR_ARG;
     bm_status st = bm_splat_project_desc_check(desc);
     if (st != BM_OK) return st;
@@ -2868,8 +2902,8 @@ bm_status bm_gpu_splat_project_f32_encode(
     if (st != BM_OK) return st;
 
     id<MTLComputePipelineState> pso =
-        (desc->sh_degree == 3u) ? eng->cache->project_sh3
-                                : eng->cache->project_gen;
+        (desc->sh_degree == 3u) ? lazy_cache_get(eng)->project_sh3
+                                : lazy_cache_get(eng)->project_gen;
     if (pso == nil || pso.maxTotalThreadsPerThreadgroup == 0u) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -2925,12 +2959,13 @@ bm_status bm_gpu_splat_raster_fwd_f32_encode(
     const bm_splat_raster_desc *desc,
     const bm_splat_raster_fwd_gpu_bufs *bufs)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) return BM_ERR_ARG;
     bm_status st = bm_splat_raster_desc_check(desc);
     if (st != BM_OK) return st;
     st = validate_raster_fwd_bufs(desc, bufs, NULL);
     if (st != BM_OK) return st;
-    if (!pso_supports_tg(eng->cache->raster_fwd, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->raster_fwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -2968,13 +3003,14 @@ bm_status bm_gpu_splat_raster_bwd_f32_encode(
     const bm_splat_raster_desc *desc,
     const bm_splat_raster_bwd_gpu_bufs *bufs)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (eng == NULL || command_buffer == NULL) return BM_ERR_ARG;
     bm_status st = bm_splat_raster_desc_check(desc);
     if (st != BM_OK) return st;
     st = validate_raster_bwd_bufs(desc, bufs, NULL);
     if (st != BM_OK) return st;
-    if (!pso_supports_tg(eng->cache->zero_bwd_grads, 256u) ||
-        !pso_supports_tg(eng->cache->raster_bwd, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->zero_bwd_grads, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->raster_bwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -3106,8 +3142,8 @@ bm_status bm_gpu_splat_project_f32(bm_gpu_splat *eng,
     }
 
     id<MTLComputePipelineState> pso =
-        (desc->sh_degree == 3u) ? eng->cache->project_sh3
-                                : eng->cache->project_gen;
+        (desc->sh_degree == 3u) ? lazy_cache_get(eng)->project_sh3
+                                : lazy_cache_get(eng)->project_gen;
     if (pso == nil || pso.maxTotalThreadsPerThreadgroup == 0u) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3393,7 +3429,7 @@ bm_status bm_gpu_splat_raster_fwd_f32(bm_gpu_splat *eng,
         return bm_cpu_splat_raster_fwd_range_f32(desc, &cin, &cout, 0u, gy, 0u);
     }
 
-    if (!pso_supports_tg(eng->cache->raster_fwd, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->raster_fwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -3590,8 +3626,8 @@ bm_status bm_gpu_splat_raster_bwd_f32(bm_gpu_splat *eng,
         return bm_cpu_splat_raster_bwd_range_f32(desc, &cin, &cout, 0u, gy, 0u);
     }
 
-    if (!pso_supports_tg(eng->cache->zero_bwd_grads, 256u) ||
-        !pso_supports_tg(eng->cache->raster_bwd, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->zero_bwd_grads, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->raster_bwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -3802,7 +3838,7 @@ bm_status bm_gpu_splat_render_f32(bm_gpu_splat *eng,
 
     st = check_bin_sort_psos(eng);
     if (st != BM_OK) return st;
-    if (!pso_supports_tg(eng->cache->raster_fwd, 256u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->raster_fwd, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 

@@ -4997,6 +4997,32 @@ struct bm_gpu_lp {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_lp_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static lp_gpu_cache *lazy_cache_build(bm_gpu_lp *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    lp_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_lp_build_lock);
+    if (c->cache == NULL) {
+        lp_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    lp_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_lp_build_lock);
+    return out;
+}
+
+static lp_gpu_cache *lazy_cache_get(const bm_gpu_lp *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_lp *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_lp *ctx, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + LP_SPIN_TIMEOUT_NS;
@@ -5729,7 +5755,8 @@ static bm_status encode_equil(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                               int need_stats, id<MTLBuffer> sum_b,
                               size_t sum_off)
 {
-    lp_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    lp_gpu_cache *c = lazy_cache_get(ctx);
     const bm_lp_equilibrate_desc *d = (const bm_lp_equilibrate_desc *)call->desc;
     const uint32_t m = d->m, n = d->n, nnz = d->nnz;
     const uint32_t ruiz_iters =
@@ -5848,7 +5875,8 @@ static bm_status encode_cone(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                              int need_stats, id<MTLBuffer> sum_b,
                              size_t sum_off)
 {
-    lp_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    lp_gpu_cache *c = lazy_cache_get(ctx);
     const bm_lp_cone_desc *d = (const bm_lp_cone_desc *)call->desc;
     const uint32_t large_cap =
         (d->uniform_dim == 0u && d->n_cones > 0u) ? d->n_cones : 1u;
@@ -5983,7 +6011,8 @@ static bm_status encode_pdlp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                              uint32_t gpu_batch, id<MTLBuffer> sum_b,
                              size_t sum_off)
 {
-    lp_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    lp_gpu_cache *c = lazy_cache_get(ctx);
     const bm_lp_pdlp_desc *d = (const bm_lp_pdlp_desc *)call->desc;
     const uint32_t m = d->m, n = d->n, nnz = d->nnz;
     const uint32_t nb = gpu_batch;
@@ -6360,7 +6389,8 @@ static bm_status encode_qp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                            uint32_t gpu_batch, id<MTLBuffer> sum_b,
                            size_t sum_off)
 {
-    lp_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    lp_gpu_cache *c = lazy_cache_get(ctx);
     const bm_lp_qp_desc *d = (const bm_lp_qp_desc *)call->desc;
     const uint32_t m = d->m, n = d->n, nb = gpu_batch;
     const uint32_t max_iters = d->max_iters > 0u ? d->max_iters : 200u;
@@ -6776,7 +6806,8 @@ static bm_status encode_socp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                              BmLpScratch *sc, const lp_call *call,
                              id<MTLBuffer> sum_b, size_t sum_off)
 {
-    lp_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    lp_gpu_cache *c = lazy_cache_get(ctx);
     const bm_lp_socp_desc *d = (const bm_lp_socp_desc *)call->desc;
     const uint32_t m = d->m, n = d->n, nnz = d->nnz, nc = d->n_cones;
     const uint32_t max_iters = d->max_iters > 0u ? d->max_iters : 500u;
@@ -7346,7 +7377,8 @@ static bm_status encode_op(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                            uint32_t gpu_items, uint32_t gpu_elems,
                            int need_stats, id<MTLBuffer> sum_b, size_t sum_off)
 {
-    bm_status st = check_op_psos(ctx->cache, call->op);
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    bm_status st = check_op_psos(lazy_cache_get(ctx), call->op);
     if (st != BM_OK) return st;
     switch (call->op) {
     case LP_OP_EQUIL:
@@ -7831,7 +7863,7 @@ static bm_status run_equil_hetero_locked(bm_gpu_lp *ctx, const lp_call *call,
                                          uint64_t *wall_ns_out,
                                          int *used_ts_out)
 {
-    lp_gpu_cache *c = ctx->cache;
+    lp_gpu_cache *c = lazy_cache_get(ctx);
     BmLpScratch *sc = ctx->sync_scratch;
     const bm_lp_equilibrate_desc *d = (const bm_lp_equilibrate_desc *)call->desc;
     const uint32_t m = d->m, n = d->n, nnz = d->nnz;
@@ -8613,8 +8645,6 @@ bm_status bm_gpu_lp_create(void *device, void *queue, bm_lp_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        lp_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         BmLpScratch *sync_sc = [[BmLpScratch alloc] init];
         BmLpScratchPool *pool = [[BmLpScratchPool alloc] init];
@@ -8632,10 +8662,18 @@ bm_status bm_gpu_lp_create(void *device, void *queue, bm_lp_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_scratch = sync_sc;
         ctx->encode_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_LP_CPU && mode != BM_LP_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_lp_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }

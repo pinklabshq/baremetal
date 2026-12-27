@@ -2881,6 +2881,32 @@ struct bm_gpu_train {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_train_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static train_gpu_cache *lazy_cache_build(bm_gpu_train *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    train_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_train_build_lock);
+    if (c->cache == NULL) {
+        train_gpu_cache *built = get_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    train_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_train_build_lock);
+    return out;
+}
+
+static train_gpu_cache *lazy_cache_get(const bm_gpu_train *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_train *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_train *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + TRAIN_GPU_SPIN_TIMEOUT_NS;
@@ -3160,10 +3186,6 @@ bm_status bm_gpu_train_create(void *device, void *queue, bm_train_mode mode,
             return BM_ERR_ARG;
         }
 
-        train_gpu_cache *cache = get_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_train *eng = calloc(1u, sizeof *eng);
         if (eng == NULL) {
@@ -3175,7 +3197,6 @@ bm_status bm_gpu_train_create(void *device, void *queue, bm_train_mode mode,
         eng->queue = q;
         eng->event = [dev newSharedEvent];
         eng->mode = mode;
-        eng->cache = cache;
         eng->encode_pool = [[BmTrainScratchPool alloc] init];
         eng->dummy_buf =
             [dev newBufferWithLength:64u options:MTLResourceStorageModePrivate];
@@ -3188,6 +3209,15 @@ bm_status bm_gpu_train_create(void *device, void *queue, bm_train_mode mode,
                     "Metal refused training engine state");
             return BM_ERR_METAL;
         }
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TRAIN_CPU && mode != BM_TRAIN_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_train_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3252,10 +3282,11 @@ static bm_status encode_xent_range(const bm_gpu_train *eng,
                                    id<MTLBuffer> sum_b, size_t sum_off,
                                    uint32_t row_start, uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end && sum_b == nil) {
         return BM_OK;
     }
-    const train_gpu_cache *c = eng->cache;
+    const train_gpu_cache *c = lazy_cache_get(eng);
     int vec_f16 = (desc->dtype == BM_TRAIN_F16) && ((desc->vocab & 7u) == 0u) &&
                   ((loff & 15u) == 0u) && ((dloff & 15u) == 0u);
     int vec_f32 = (desc->dtype == BM_TRAIN_F32) && ((desc->vocab & 3u) == 0u) &&
@@ -3321,6 +3352,7 @@ static bm_status encode_gnorm_internal(
     bm_train_dtype dtype, float max_norm, float eps, id<MTLBuffer> out_b,
     size_t out_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     gpu_gnorm_entry *ents = (gpu_gnorm_entry *)sc.sharedMetaBuf.contents;
     uint64_t total_tiles = 0u;
     uint64_t total_elems = 0u;
@@ -3359,14 +3391,14 @@ static bm_status encode_gnorm_internal(
         id<MTLBuffer> gb = (__bridge id<MTLBuffer>)tensors[t].grad;
         [enc useResource:gb usage:MTLResourceUsageRead];
     }
-    [enc setComputePipelineState:eng->cache->gnorm_part_multi];
+    [enc setComputePipelineState:lazy_cache_get(eng)->gnorm_part_multi];
     [enc setBuffer:sc.sharedMetaBuf offset:0 atIndex:0];
     [enc setBuffer:sc.privBuf offset:0 atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:eng->cache->gnorm_finalize];
+    [enc setComputePipelineState:lazy_cache_get(eng)->gnorm_finalize];
     [enc setBuffer:sc.privBuf offset:0 atIndex:0];
     [enc setBuffer:out_b offset:out_off atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
@@ -3410,6 +3442,7 @@ static bm_status encode_adamw_range(const bm_gpu_train *eng,
                                     id<MTLBuffer> clipb, size_t clipoff,
                                     uint64_t count)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (count == 0u) {
         return BM_OK;
     }
@@ -3428,7 +3461,7 @@ static bm_status encode_adamw_range(const bm_gpu_train *eng,
         return BM_ERR_METAL;
     }
     if (desc->grad_dtype == BM_TRAIN_F32) {
-        [enc setComputePipelineState:eng->cache->adamw_f32];
+        [enc setComputePipelineState:lazy_cache_get(eng)->adamw_f32];
         [enc setBuffer:pb offset:poff atIndex:0];
         [enc setBuffer:gb offset:goff atIndex:1];
         [enc setBuffer:mb offset:moff atIndex:2];
@@ -3438,7 +3471,7 @@ static bm_status encode_adamw_range(const bm_gpu_train *eng,
     } else {
         id<MTLBuffer> mf_bind = mfb != nil ? mfb : eng->dummy_buf;
         size_t mf_off = mfb != nil ? mfoff : 0u;
-        [enc setComputePipelineState:eng->cache->adamw_f16];
+        [enc setComputePipelineState:lazy_cache_get(eng)->adamw_f16];
         [enc setBuffer:pb offset:poff atIndex:0];
         [enc setBuffer:gb offset:goff atIndex:1];
         [enc setBuffer:mb offset:moff atIndex:2];
@@ -3459,6 +3492,7 @@ static bm_status encode_adamw_multi_internal(
     const bm_train_adamw_gpu_tensor *tensors, uint32_t num_tensors,
     id<MTLBuffer> clipb, size_t clipoff)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     gpu_adamw_entry *ents = (gpu_adamw_entry *)sc.sharedMetaBuf.contents;
     uint64_t total_tiles = 0u;
     for (uint32_t t = 0u; t < num_tensors; t++) {
@@ -3515,8 +3549,8 @@ static bm_status encode_adamw_multi_internal(
         }
     }
     [enc setComputePipelineState:desc->grad_dtype == BM_TRAIN_F32
-                                     ? eng->cache->adamw_multi_f32
-                                     : eng->cache->adamw_multi_f16];
+                                     ? lazy_cache_get(eng)->adamw_multi_f32
+                                     : lazy_cache_get(eng)->adamw_multi_f16];
     [enc setBuffer:sc.sharedMetaBuf offset:0 atIndex:0];
     [enc setBuffer:cb_bind offset:cb_off atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
@@ -3533,6 +3567,7 @@ static bm_status encode_sdpa_fwd_groups(
     id<MTLBuffer> ob, size_t ooff, id<MTLBuffer> lseb, size_t lseoff,
     uint32_t g_start, uint32_t g_count)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (g_count == 0u) {
         return BM_OK;
     }
@@ -3559,7 +3594,7 @@ static bm_status encode_sdpa_fwd_groups(
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    [enc setComputePipelineState:eng->cache->sdpa[di][ti].fwd_lse];
+    [enc setComputePipelineState:lazy_cache_get(eng)->sdpa[di][ti].fwd_lse];
     [enc setBuffer:qb offset:qoff atIndex:0];
     [enc setBuffer:kb offset:koff atIndex:1];
     [enc setBuffer:vb offset:voff atIndex:2];
@@ -3578,6 +3613,7 @@ static bm_status encode_sdpa_bwd_groups(
     const bm_train_sdpa_desc *desc, const bm_train_sdpa_bwd_gpu_bufs *bufs,
     uint32_t g_start, uint32_t g_count)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (g_count == 0u) {
         return BM_OK;
     }
@@ -3631,8 +3667,8 @@ static bm_status encode_sdpa_bwd_groups(
 
     // Pass 1: D_vec
     uint32_t total_q_rows = g_count * gqa * desc->seq_q;
-    [enc setComputePipelineState:ti ? eng->cache->sdpa_bwd_dvec_f16
-                                    : eng->cache->sdpa_bwd_dvec_f32];
+    [enc setComputePipelineState:ti ? lazy_cache_get(eng)->sdpa_bwd_dvec_f16
+                                    : lazy_cache_get(eng)->sdpa_bwd_dvec_f32];
     [enc setBuffer:ob offset:bufs->o_off atIndex:0];
     [enc setBuffer:dob offset:bufs->do_off atIndex:1];
     [enc setBuffer:dvec_buf offset:0 atIndex:2];
@@ -3642,7 +3678,7 @@ static bm_status encode_sdpa_bwd_groups(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     // Pass 2: KV-outer dK, dV
-    [enc setComputePipelineState:eng->cache->sdpa[di][ti].bwd_dkdv];
+    [enc setComputePipelineState:lazy_cache_get(eng)->sdpa[di][ti].bwd_dkdv];
     [enc setBuffer:qb offset:bufs->q_off atIndex:0];
     [enc setBuffer:kb offset:bufs->k_off atIndex:1];
     [enc setBuffer:vb offset:bufs->v_off atIndex:2];
@@ -3657,7 +3693,7 @@ static bm_status encode_sdpa_bwd_groups(
         threadsPerThreadgroup:MTLSizeMake(dk_nthr, 1u, 1u)];
 
     // Pass 3: Q-outer dQ
-    [enc setComputePipelineState:eng->cache->sdpa[di][ti].bwd_dq];
+    [enc setComputePipelineState:lazy_cache_get(eng)->sdpa[di][ti].bwd_dq];
     [enc setBuffer:qb offset:bufs->q_off atIndex:0];
     [enc setBuffer:kb offset:bufs->k_off atIndex:1];
     [enc setBuffer:vb offset:bufs->v_off atIndex:2];
@@ -3696,13 +3732,14 @@ static bm_status encode_rmsnorm_bwd_range(
     id<MTLBuffer> dxb, size_t dxoff, id<MTLBuffer> dwb, size_t dwoff,
     uint32_t dw_out_dtype, uint32_t row_start, uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end) {
         return BM_OK;
     }
     uint32_t nrows = row_end - row_start;
     uint32_t n_parts = choose_rms_parts(nrows, desc->dim);
     uint32_t stride = rms_part_stride(desc->dim);
-    const train_gpu_cache *c = eng->cache;
+    const train_gpu_cache *c = lazy_cache_get(eng);
     int aligned16 = ((xoff & 15u) == 0u) && ((woff & 15u) == 0u) &&
                     ((dyoff & 15u) == 0u) && ((dxoff & 15u) == 0u);
     int use_4vec_f16 = (desc->dtype == BM_TRAIN_F16) && aligned16 &&
@@ -3834,6 +3871,7 @@ static bm_status encode_swiglu_bwd_range(
     id<MTLBuffer> dgb, size_t dgoff, id<MTLBuffer> dub, size_t duoff,
     uint64_t start, uint64_t count)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (count == 0u) {
         return BM_OK;
     }
@@ -3863,7 +3901,7 @@ static bm_status encode_swiglu_bwd_range(
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    const train_gpu_cache *c = eng->cache;
+    const train_gpu_cache *c = lazy_cache_get(eng);
     id<MTLComputePipelineState> pso =
         vec8_f16
             ? c->swiglu_bwd_f16_vec8

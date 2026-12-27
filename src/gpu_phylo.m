@@ -4371,6 +4371,32 @@ struct bm_gpu_phylo {
     uint32_t next_evict[POP_COUNT];
 };
 
+static pthread_mutex_t g_phylo_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static phylo_gpu_cache *lazy_cache_build(bm_gpu_phylo *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    phylo_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_phylo_build_lock);
+    if (c->cache == NULL) {
+        phylo_gpu_cache *built = get_phylo_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    phylo_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_phylo_build_lock);
+    return out;
+}
+
+static phylo_gpu_cache *lazy_cache_get(const bm_gpu_phylo *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_phylo *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t phylo_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                        uint64_t c, uint64_t d)
 {
@@ -4556,8 +4582,6 @@ bm_status bm_gpu_phylo_create(void *device, void *queue, bm_phylo_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        phylo_gpu_cache *cache = get_phylo_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmPhyloScratchPool *pool = [[BmPhyloScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -4570,11 +4594,19 @@ bm_status bm_gpu_phylo_create(void *device, void *queue, bm_phylo_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_PHYLO_CPU && mode != BM_PHYLO_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_phylo_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -4687,6 +4719,7 @@ static bm_status encode_trans_internal(
     bm_phylo_buf summary, const bm_phylo_trans_params *params, uint32_t b_start,
     uint32_t b_end, int want_summary, BmPhyloScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_phylo_trans_params_check(params);
     if (st != BM_OK) return st;
@@ -4740,7 +4773,7 @@ static bm_status encode_trans_internal(
     };
     if (check_mtl_overlaps(outs, 4u, ins, 4u)) return BM_ERR_ARG;
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, PHYLO_TG) ||
         !pso_fits(c, K_TRANS_DECOMP, PHYLO_TG) ||
         !pso_fits(c, K_TRANS_EVAL, 64u) ||
@@ -4880,6 +4913,7 @@ static bm_status encode_fels_internal(
     const bm_phylo_felsenstein_params *params, uint32_t s_start, uint32_t s_end,
     int want_summary, BmPhyloScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_phylo_felsenstein_params_check(params);
     if (st != BM_OK) return st;
@@ -4934,7 +4968,7 @@ static bm_status encode_fels_internal(
     };
     if (check_mtl_overlaps(outs, 2u, ins, 6u)) return BM_ERR_ARG;
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, PHYLO_TG) ||
         !pso_fits(c, K_FELS_SCHED, PHYLO_TG) ||
         !pso_fits(c, K_FELS_RED_P1, PHYLO_TG) ||
@@ -5151,6 +5185,7 @@ static bm_status encode_nni_internal(
     const bm_phylo_nni_params *params, uint32_t s_start, uint32_t s_end,
     int run_nr, int want_summary, BmPhyloScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_phylo_nni_params_check(params);
     if (st != BM_OK) return st;
@@ -5225,7 +5260,7 @@ static bm_status encode_nni_internal(
     };
     if (check_mtl_overlaps(outs, 6u, ins, 8u)) return BM_ERR_ARG;
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, PHYLO_TG) ||
         !pso_fits(c, K_TRANS_DECOMP, PHYLO_TG) ||
         !pso_fits(c, K_TRANS_EVAL, 64u) ||
@@ -5524,6 +5559,7 @@ static bm_status encode_dist_internal(
     const bm_phylo_dist_params *params, uint32_t r_start, uint32_t r_end,
     int want_summary, BmPhyloScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_phylo_dist_params_check(params);
     if (st != BM_OK) return st;
@@ -5555,7 +5591,7 @@ static bm_status encode_dist_internal(
     phylo_mtl_range ins[1] = {{ps_b, packed_seq.off, in_len}};
     if (check_mtl_overlaps(outs, 2u, ins, 1u)) return BM_ERR_ARG;
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, PHYLO_TG) ||
         !pso_fits(c, K_DIST_UNPACK4, PHYLO_TG) ||
         !pso_fits(c, K_DIST_TILED, PHYLO_TG) ||
@@ -5671,6 +5707,7 @@ static bm_status encode_nj_internal(
     const bm_phylo_nj_params *params, int want_summary,
     BmPhyloScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_phylo_nj_params_check(params);
     if (st != BM_OK) return st;
@@ -5696,7 +5733,7 @@ static bm_status encode_nj_internal(
     phylo_mtl_range ins[1] = {{dm_b, dist_mat.off, d_len}};
     if (check_mtl_overlaps(outs, 2u, ins, 1u)) return BM_ERR_ARG;
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, PHYLO_TG) ||
         !pso_fits(c, K_NJ_INIT, PHYLO_TG) ||
         !pso_fits(c, K_NJ_ROWSUM, PHYLO_TG) ||
@@ -5866,6 +5903,7 @@ static bm_status encode_wf_internal(
     uint32_t b_end, int normalize_het, int want_summary,
     BmPhyloScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_phylo_wf_params_check(params);
     if (st != BM_OK) return st;
@@ -5917,7 +5955,7 @@ static bm_status encode_wf_internal(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 2u)) return BM_ERR_ARG;
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, PHYLO_TG) ||
         !pso_fits(c, K_WF_VALIDATE, PHYLO_TG) ||
         !pso_fits_sg32(c, K_WF_SIM, PHYLO_TG) ||
@@ -6485,7 +6523,7 @@ static bm_status gpu_nni_eval_cands_slice(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) { [ctx->pool recycle:sc]; return BM_ERR_METAL; }
 
-    const phylo_gpu_cache *c = ctx->cache;
+    const phylo_gpu_cache *c = lazy_cache_get(ctx);
     id<MTLBuffer> ops_b = (__bridge id<MTLBuffer>)ops.buf;
     id<MTLBuffer> tip_b = (__bridge id<MTLBuffer>)tip_states.buf;
     id<MTLBuffer> sw_b = (__bridge id<MTLBuffer>)site_weights.buf;

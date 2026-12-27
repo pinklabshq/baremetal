@@ -1733,6 +1733,32 @@ struct bm_gpu_plasma {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_plasma_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static pl_gpu_cache *lazy_cache_build(bm_gpu_plasma *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    pl_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_plasma_build_lock);
+    if (c->cache == NULL) {
+        pl_gpu_cache *built = get_pl_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    pl_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_plasma_build_lock);
+    return out;
+}
+
+static pl_gpu_cache *lazy_cache_get(const bm_gpu_plasma *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_plasma *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_plasma *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + PL_GPU_SPIN_TIMEOUT_NS;
@@ -2044,8 +2070,6 @@ bm_status bm_gpu_plasma_create(void *device, void *queue, bm_plasma_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        pl_gpu_cache *cache = get_pl_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmPlasmaScratch *sync_sc = [[BmPlasmaScratch alloc] init];
         BmPlasmaScratchPool *pool = [[BmPlasmaScratchPool alloc] init];
@@ -2076,12 +2100,20 @@ bm_status bm_gpu_plasma_create(void *device, void *queue, bm_plasma_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->g3 = g3;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_PLASMA_CPU && mode != BM_PLASMA_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_plasma_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2355,7 +2387,7 @@ static bm_status gather_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
                              const bm_plasma_gather_params *p,
                              id<MTLBuffer> sum, size_t so)
 {
-    pl_gpu_cache *c = ctx->cache;
+    pl_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !fits(c, P_GATHER, PL_EW_TG)) return BM_ERR_METAL;
     pl_gp gp;
     memset(&gp, 0, sizeof gp);
@@ -2410,7 +2442,7 @@ static bm_status push_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
                            const push_args *a, const bm_plasma_push_params *p,
                            id<MTLBuffer> sum, size_t so)
 {
-    pl_gpu_cache *c = ctx->cache;
+    pl_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !fits(c, P_PUSH, PL_EW_TG)) return BM_ERR_METAL;
     pl_gp gp;
     memset(&gp, 0, sizeof gp);
@@ -2503,7 +2535,7 @@ static bm_status deposit_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
                               const bm_plasma_deposit_params *p,
                               id<MTLBuffer> sum, size_t so)
 {
-    pl_gpu_cache *c = ctx->cache;
+    pl_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !dep_fits(c)) return BM_ERR_METAL;
     pl_gp gp;
     memset(&gp, 0, sizeof gp);
@@ -2573,7 +2605,7 @@ static bm_status em_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
                          const bm_plasma_em_params *p, int stats,
                          id<MTLBuffer> sum, size_t so)
 {
-    pl_gpu_cache *c = ctx->cache;
+    pl_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !dep_fits(c) || !fits(c, P_PUSH, PL_EW_TG) ||
         !fits(c, P_YEE_B, PL_EW_TG) || !fits(c, P_YEE_E, PL_EW_TG) ||
         (stats && !stats_fits(c))) {
@@ -2664,7 +2696,7 @@ static bm_status es_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
                          uint32_t s1, int first, int last, int stats,
                          id<MTLBuffer> sum, size_t so)
 {
-    pl_gpu_cache *c = ctx->cache;
+    pl_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !dep_fits(c) || !fits(c, P_PUSH, PL_EW_TG) ||
         !fits(c, P_POIS, PL_EW_TG) || !fits(c, P_GRAD, PL_EW_TG) ||
         (stats && !stats_fits(c))) {
@@ -2778,7 +2810,7 @@ static bm_status collide_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
                               const bm_plasma_collide_params *p, int stats,
                               id<MTLBuffer> sum, size_t so)
 {
-    pl_gpu_cache *c = ctx->cache;
+    pl_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !fits(c, P_CHEAD, PL_EW_TG) ||
         !fits(c, P_CCELL, PL_EW_TG) || (stats && !stats_fits(c))) {
         return BM_ERR_METAL;

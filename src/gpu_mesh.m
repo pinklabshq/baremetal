@@ -2859,6 +2859,32 @@ struct bm_gpu_mesh {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_mesh_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static mesh_gpu_cache *lazy_cache_build(bm_gpu_mesh *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    mesh_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_mesh_build_lock);
+    if (c->cache == NULL) {
+        mesh_gpu_cache *built = get_mesh_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    mesh_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_mesh_build_lock);
+    return out;
+}
+
+static mesh_gpu_cache *lazy_cache_get(const bm_gpu_mesh *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_mesh *)ctx_in, NULL, 0u);
+}
+
 struct bm_gpu_mesh_topo {
     id<MTLDevice> dev;
     bm_mesh_topo host;
@@ -3108,8 +3134,6 @@ bm_status bm_gpu_mesh_create(void *device, void *queue, bm_mesh_mode mode,
             set_msg(message, message_size, "failed to create command queue");
             return BM_ERR_METAL;
         }
-        mesh_gpu_cache *cache = get_mesh_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmMeshScratch *sc = [[BmMeshScratch alloc] init];
@@ -3127,10 +3151,18 @@ bm_status bm_gpu_mesh_create(void *device, void *queue, bm_mesh_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = sc;
         eng->encode_pool = pool;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_MESH_CPU && mode != BM_MESH_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_mesh_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4352,6 +4384,7 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32_encode(
     void *diag_buf, size_t diag_off, void *area_buf, size_t area_off,
     void *summary_buf, size_t summary_off, const bm_mesh_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_mesh_params_check(params, 0u);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || topo == NULL ||
@@ -4389,7 +4422,7 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32_encode(
         st = check_m_x_n_overlaps(outs, ooffs, olens, 4, ins, ioffs, ilens, 1);
         if (st != BM_OK) return st;
 
-        st = check_ddg_psos(ctx->cache);
+        st = check_ddg_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmMeshScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4407,12 +4440,12 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32_encode(
         const float cot_clamp = (params != NULL && params->cot_clamp > 0.0f)
                                     ? params->cot_clamp
                                     : BM_MESH_DEFAULT_COT_CLAMP;
-        enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
         uint32_t ng = 1u;
-        enc_ddg_core(enc, ctx->cache, topo, vb, verts_off, ewb, edge_w_off, dgb,
+        enc_ddg_core(enc, lazy_cache_get(ctx), topo, vb, verts_off, ewb, edge_w_off, dgb,
                      diag_off, arb, area_off, nil, 0u, nil, 0u, nil, 0u, nil,
                      0u, sc, 0u, nv, cot_clamp, 0, sb != nil, &ng);
-        enc_finalize(enc, ctx->cache, sc, 0u, ng, 0u, sb, summary_off, 0);
+        enc_finalize(enc, lazy_cache_get(ctx), sc, 0u, ng, 0u, sb, summary_off, 0);
         [enc endEncoding];
 
         const uint64_t next_sig = sc.doneSig + 1ull;
@@ -4431,6 +4464,7 @@ bm_status bm_gpu_mesh_curvature_f32_encode(
     void *laplacian_buf, size_t laplacian_off, void *summary_buf,
     size_t summary_off, const bm_mesh_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_mesh_params_check(params, BM_MESH_FLAG_BOUNDARY_GAUSS_PI);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || topo == NULL ||
@@ -4477,7 +4511,7 @@ bm_status bm_gpu_mesh_curvature_f32_encode(
         st = check_m_x_n_overlaps(outs, ooffs, olens, 6, ins, ioffs, ilens, 1);
         if (st != BM_OK) return st;
 
-        st = check_ddg_psos(ctx->cache);
+        st = check_ddg_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmMeshScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4498,13 +4532,13 @@ bm_status bm_gpu_mesh_curvature_f32_encode(
         const int bnd_pi =
             (params != NULL &&
              (params->flags & BM_MESH_FLAG_BOUNDARY_GAUSS_PI) != 0u);
-        enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
         uint32_t ng = 1u;
-        enc_ddg_core(enc, ctx->cache, topo, vb, verts_off, nil, 0u, nil, 0u,
+        enc_ddg_core(enc, lazy_cache_get(ctx), topo, vb, verts_off, nil, 0u, nil, 0u,
                      arb, area_off, nmb, normals_off, mhb, mean_curv_off, gkb,
                      gauss_curv_off, lpb, laplacian_off, sc, 0u, nv, cot_clamp,
                      bnd_pi, sb != nil, &ng);
-        enc_finalize(enc, ctx->cache, sc, 0u, ng, 0u, sb, summary_off, 0);
+        enc_finalize(enc, lazy_cache_get(ctx), sc, 0u, ng, 0u, sb, summary_off, 0);
         [enc endEncoding];
 
         const uint64_t next_sig = sc.doneSig + 1ull;
@@ -4522,6 +4556,7 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32_encode(
     size_t y_out_off, void *summary_buf, size_t summary_off,
     const bm_mesh_spmv_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_mesh_spmv_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || topo == NULL ||
@@ -4565,7 +4600,7 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32_encode(
         st = check_m_x_n_overlaps(outs, ooffs, olens, 2, ins, ioffs, ilens, 4);
         if (st != BM_OK) return st;
 
-        st = check_spmv_psos(ctx->cache);
+        st = check_spmv_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmMeshScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4580,11 +4615,11 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
-        enc_spmv_core(enc, ctx->cache, topo, ewb, edge_w_off, dgb, diag_off,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
+        enc_spmv_core(enc, lazy_cache_get(ctx), topo, ewb, edge_w_off, dgb, diag_off,
                       arb, area_off, xb, x_off, yb, y_out_off, sc, 0u, nv, ch,
                       alpha, beta);
-        enc_finalize(enc, ctx->cache, sc, 1u, 1u, 0u, sb, summary_off, 0);
+        enc_finalize(enc, lazy_cache_get(ctx), sc, 1u, 1u, 0u, sb, summary_off, 0);
         [enc endEncoding];
 
         const uint64_t next_sig = sc.doneSig + 1ull;
@@ -4603,6 +4638,7 @@ bm_status bm_gpu_mesh_smooth_f32_encode(
     size_t x_pin_off, void *verts_out_buf, size_t verts_out_off,
     void *summary_buf, size_t summary_off, const bm_mesh_smooth_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_mesh_smooth_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || topo == NULL ||
@@ -4661,7 +4697,7 @@ bm_status bm_gpu_mesh_smooth_f32_encode(
         st = check_m_x_n_overlaps(outs, ooffs, olens, 2, ins, ioffs, ilens, 6);
         if (st != BM_OK) return st;
 
-        st = check_smooth_psos(ctx->cache, method);
+        st = check_smooth_psos(lazy_cache_get(ctx), method);
         if (st != BM_OK) return st;
 
         BmMeshScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4692,7 +4728,7 @@ bm_status bm_gpu_mesh_smooth_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_smooth_core(enc, ctx->cache, topo, vinb, verts_in_off, ewb,
+        enc_smooth_core(enc, lazy_cache_get(ctx), topo, vinb, verts_in_off, ewb,
                         edge_w_off, dgb, diag_off, arb, area_off, fxb,
                         fixed_off, xpb, x_pin_off, voutb, verts_out_off, sb,
                         summary_off, 0, sc, params);
@@ -4714,6 +4750,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32_encode(
     void *dist_out_buf, size_t dist_out_off, void *summary_buf,
     size_t summary_off, const bm_mesh_geodesic_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_mesh_geodesic_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || topo == NULL ||
@@ -4764,7 +4801,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32_encode(
         st = check_m_x_n_overlaps(outs, ooffs, olens, 2, ins, ioffs, ilens, 5);
         if (st != BM_OK) return st;
 
-        st = check_geo_psos(ctx->cache);
+        st = check_geo_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmMeshScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4792,7 +4829,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_geodesic_core(enc, ctx->cache, topo, vb, verts_off, ewb, edge_w_off,
+        enc_geodesic_core(enc, lazy_cache_get(ctx), topo, vb, verts_off, ewb, edge_w_off,
                           dgb, diag_off, arb, area_off, n_sources, srcb,
                           sources_off, distb, dist_out_off, sb, summary_off, 0,
                           sc, params);
@@ -4815,6 +4852,7 @@ bm_status bm_gpu_mesh_arap_f32_encode(
     void *rotations_out_buf, size_t rotations_out_off, void *summary_buf,
     size_t summary_off, const bm_mesh_arap_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_mesh_arap_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb_ptr == NULL || topo == NULL ||
@@ -4870,7 +4908,7 @@ bm_status bm_gpu_mesh_arap_f32_encode(
         st = check_m_x_n_overlaps(outs, ooffs, olens, 3, ins, ioffs, ilens, 6);
         if (st != BM_OK) return st;
 
-        st = check_arap_psos(ctx->cache);
+        st = check_arap_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmMeshScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4898,7 +4936,7 @@ bm_status bm_gpu_mesh_arap_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_arap_core(enc, ctx->cache, topo, vrb, verts_rest_off, vib,
+        enc_arap_core(enc, lazy_cache_get(ctx), topo, vrb, verts_rest_off, vib,
                       verts_init_off, ewb, edge_w_off, dgb, diag_off, fxb,
                       fixed_off, hpb, handle_pos_off, vob, verts_out_off, rotb,
                       rotations_out_off, sb, summary_off, 0, sc, params);
@@ -4990,7 +5028,7 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32(bm_gpu_mesh *ctx,
                 arb != nil ? (float *)arb.contents : NULL, params, info);
         }
 
-        st = check_ddg_psos(ctx->cache);
+        st = check_ddg_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
         const float cot_clamp = (params != NULL && params->cot_clamp > 0.0f)
                                     ? params->cot_clamp
@@ -5041,12 +5079,12 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32(bm_gpu_mesh *ctx,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
+                enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
                 uint32_t ng = 1u;
-                enc_ddg_core(enc, ctx->cache, topo, vb, 0u, ewb, 0u, dgb, 0u,
+                enc_ddg_core(enc, lazy_cache_get(ctx), topo, vb, 0u, ewb, 0u, dgb, 0u,
                              arb, 0u, nil, 0u, nil, 0u, nil, 0u, nil, 0u, sc,
                              0u, g_v, cot_clamp, 0, info != NULL, &ng);
-                enc_finalize(enc, ctx->cache, sc, 0u, ng, 0u, nil, 0u, 1);
+                enc_finalize(enc, lazy_cache_get(ctx), sc, 0u, ng, 0u, nil, 0u, 1);
                 [enc endEncoding];
 
                 const uint64_t sig =
@@ -5117,12 +5155,12 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32(bm_gpu_mesh *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
         uint32_t ng = 1u;
-        enc_ddg_core(enc, ctx->cache, topo, vb, 0u, ewb, 0u, dgb, 0u, arb, 0u,
+        enc_ddg_core(enc, lazy_cache_get(ctx), topo, vb, 0u, ewb, 0u, dgb, 0u, arb, 0u,
                      nil, 0u, nil, 0u, nil, 0u, nil, 0u, sc, 0u, nv, cot_clamp,
                      0, info != NULL, &ng);
-        enc_finalize(enc, ctx->cache, sc, 0u, ng, 0u, nil, 0u, 1);
+        enc_finalize(enc, lazy_cache_get(ctx), sc, 0u, ng, 0u, nil, 0u, 1);
         [enc endEncoding];
 
         double gns = 0.0;
@@ -5208,7 +5246,7 @@ bm_status bm_gpu_mesh_curvature_f32(bm_gpu_mesh *ctx,
                 lpb != nil ? (float *)lpb.contents : NULL, params, info);
         }
 
-        st = check_ddg_psos(ctx->cache);
+        st = check_ddg_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
         const float cot_clamp = (params != NULL && params->cot_clamp > 0.0f)
                                     ? params->cot_clamp
@@ -5269,18 +5307,18 @@ bm_status bm_gpu_mesh_curvature_f32(bm_gpu_mesh *ctx,
                     return BM_ERR_METAL;
                 }
                 if (fast_noinfo) {
-                    enc_ddg_core_sherr(enc, ctx->cache, topo, vb, 0u, nil, 0u,
+                    enc_ddg_core_sherr(enc, lazy_cache_get(ctx), topo, vb, 0u, nil, 0u,
                                        nil, 0u, arb, 0u, nmb, 0u, mhb, 0u, gkb,
                                        0u, lpb, 0u, sc, 0u, g_v, cot_clamp,
                                        bnd_pi, sc->_sh[MESH_SC_SH_STAT], 48u);
                 } else {
-                    enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR],
+                    enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR],
                                  4u);
                     uint32_t ng = 1u;
-                    enc_ddg_core(enc, ctx->cache, topo, vb, 0u, nil, 0u, nil,
+                    enc_ddg_core(enc, lazy_cache_get(ctx), topo, vb, 0u, nil, 0u, nil,
                                  0u, arb, 0u, nmb, 0u, mhb, 0u, gkb, 0u, lpb,
                                  0u, sc, 0u, g_v, cot_clamp, bnd_pi, 1, &ng);
-                    enc_finalize(enc, ctx->cache, sc, 0u, ng, 0u, nil, 0u, 1);
+                    enc_finalize(enc, lazy_cache_get(ctx), sc, 0u, ng, 0u, nil, 0u, 1);
                 }
                 [enc endEncoding];
 
@@ -5360,12 +5398,12 @@ bm_status bm_gpu_mesh_curvature_f32(bm_gpu_mesh *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
         uint32_t ng = 1u;
-        enc_ddg_core(enc, ctx->cache, topo, vb, 0u, nil, 0u, nil, 0u, arb, 0u,
+        enc_ddg_core(enc, lazy_cache_get(ctx), topo, vb, 0u, nil, 0u, nil, 0u, arb, 0u,
                      nmb, 0u, mhb, 0u, gkb, 0u, lpb, 0u, sc, 0u, nv, cot_clamp,
                      bnd_pi, info != NULL, &ng);
-        enc_finalize(enc, ctx->cache, sc, 0u, ng, 0u, nil, 0u, 1);
+        enc_finalize(enc, lazy_cache_get(ctx), sc, 0u, ng, 0u, nil, 0u, 1);
         [enc endEncoding];
 
         double gns = 0.0;
@@ -5448,7 +5486,7 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32(bm_gpu_mesh *ctx,
                 (const float *)xb.contents, (float *)yb.contents, params, info);
         }
 
-        st = check_spmv_psos(ctx->cache);
+        st = check_spmv_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -5493,7 +5531,7 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32(bm_gpu_mesh *ctx,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_spmv_core_ex(enc, ctx->cache, topo, ewb, 0u, dgb, 0u, arb,
+                enc_spmv_core_ex(enc, lazy_cache_get(ctx), topo, ewb, 0u, dgb, 0u, arb,
                                  0u, xb, 0u, yb, 0u, sc->_sh[MESH_SC_SH_STAT],
                                  48u, 0u, g_v, ch, alpha, beta);
                 [enc endEncoding];
@@ -5555,7 +5593,7 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32(bm_gpu_mesh *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_spmv_core_ex(enc, ctx->cache, topo, ewb, 0u, dgb, 0u, arb, 0u, xb,
+        enc_spmv_core_ex(enc, lazy_cache_get(ctx), topo, ewb, 0u, dgb, 0u, arb, 0u, xb,
                          0u, yb, 0u, sc->_sh[MESH_SC_SH_STAT], 48u, 0u, nv, ch,
                          alpha, beta);
         [enc endEncoding];
@@ -5656,7 +5694,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                 (float *)voutb.contents, params, info);
         }
 
-        st = check_smooth_psos(ctx->cache, method);
+        st = check_smooth_psos(lazy_cache_get(ctx), method);
         if (st != BM_OK) return st;
 
         const uint32_t req_t = params != NULL ? params->threads : 0u;
@@ -5814,12 +5852,12 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                                 fst = BM_ERR_METAL;
                                 break;
                             }
-                            enc_zero_u32(enc, ctx->cache,
+                            enc_zero_u32(enc, lazy_cache_get(ctx),
                                          sc->_priv[MESH_SC_PRIV_ERR], 4u);
-                            enc_taubin_step(enc, ctx->cache, topo, use_ew, 0u,
+                            enc_taubin_step(enc, lazy_cache_get(ctx), topo, use_ew, 0u,
                                             use_dg, 0u, fxb, 0u, srcb, 0u, dstb,
                                             0u, sc, 0u, g_v, step);
-                            enc_finalize(enc, ctx->cache, sc, 2u, 1u, n_iters,
+                            enc_finalize(enc, lazy_cache_get(ctx), sc, 2u, 1u, n_iters,
                                          nil, 0u, 1);
                             [enc endEncoding];
 
@@ -5890,7 +5928,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                         (params != NULL &&
                          (params->flags & BM_MESH_FLAG_PCG_FIXED_ITERS) != 0u);
                     id<MTLBuffer> rhsb = sc->_sh[MESH_SC_SH_HET1];
-                    id<MTLBuffer> ro = ctx->cache->ro_dummy;
+                    id<MTLBuffer> ro = lazy_cache_get(ctx)->ro_dummy;
                     uint64_t gns_rhs_tot = 0ull, gns_pcg_tot = 0ull;
                     uint64_t cpu_tot = 0ull, lns_last = 0ull;
                     int any_wait_ts = 0;
@@ -5918,7 +5956,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                             fst = BM_ERR_METAL;
                             break;
                         }
-                        enc_zero_u32(enc1, ctx->cache,
+                        enc_zero_u32(enc1, lazy_cache_get(ctx),
                                      sc->_priv[MESH_SC_PRIV_ERR], 4u);
                         gpu_mesh_imp_rhs_p rp;
                         memset(&rp, 0, sizeof rp);
@@ -5928,7 +5966,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                         rp.has_fixed = fxb != nil ? 1u : 0u;
                         rp.has_xpin = xpb != nil ? 1u : 0u;
                         rp.dt = dt;
-                        [enc1 setComputePipelineState:ctx->cache->imp_build_rhs];
+                        [enc1 setComputePipelineState:lazy_cache_get(ctx)->imp_build_rhs];
                         [enc1 setBuffer:topo->adj_ptr_b offset:0u atIndex:0u];
                         [enc1 setBuffer:topo->adj_col_b offset:0u atIndex:1u];
                         [enc1 setBuffer:srcb offset:0u atIndex:2u];
@@ -5943,7 +5981,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                         const uint32_t ntg_g = (g_v + MESH_TG - 1u) / MESH_TG;
                         [enc1 dispatchThreadgroups:MTLSizeMake(ntg_g > 0u ? ntg_g : 1u, 1u, 1u)
                              threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                        enc_finalize(enc1, ctx->cache, sc, 1u, 1u, 0u, nil, 0u,
+                        enc_finalize(enc1, lazy_cache_get(ctx), sc, 1u, 1u, 0u, nil, 0u,
                                      1);
                         [enc1 endEncoding];
 
@@ -5997,13 +6035,13 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                             fst = BM_ERR_METAL;
                             break;
                         }
-                        enc_zero_u32(enc2, ctx->cache,
+                        enc_zero_u32(enc2, lazy_cache_get(ctx),
                                      sc->_priv[MESH_SC_PRIV_ERR], 4u);
-                        enc_pcg_core(enc2, ctx->cache, topo, use_ew, 0u, use_dg,
+                        enc_pcg_core(enc2, lazy_cache_get(ctx), topo, use_ew, 0u, use_dg,
                                      0u, use_ar, 0u, fxb, 0u, rhsb, 0u, voutb,
                                      0u, sc, 3u, 1.0f, dt, UINT32_MAX, 0u,
                                      max_pcg, rtol, fixed_it, 0);
-                        enc_finalize(enc2, ctx->cache, sc, 3u, 1u, 0u, nil, 0u,
+                        enc_finalize(enc2, lazy_cache_get(ctx), sc, 3u, 1u, 0u, nil, 0u,
                                      1);
                         [enc2 endEncoding];
                         double gns2 = 0.0;
@@ -6058,7 +6096,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_smooth_core(enc, ctx->cache, topo, vinb, 0u, ewb, 0u, dgb, 0u, arb,
+        enc_smooth_core(enc, lazy_cache_get(ctx), topo, vinb, 0u, ewb, 0u, dgb, 0u, arb,
                         0u, fxb, 0u, xpb, 0u, voutb, 0u, nil, 0u, 1, sc,
                         params);
         [enc endEncoding];
@@ -6152,7 +6190,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                 params, info);
         }
 
-        st = check_geo_psos(ctx->cache);
+        st = check_geo_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
         const uint32_t req_t = params != NULL ? params->threads : 0u;
         const float cot_clamp = (params != NULL && params->cot_clamp > 0.0f)
@@ -6267,7 +6305,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_zero_u32(enc1, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR], 4u);
+                enc_zero_u32(enc1, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR], 4u);
                 id<MTLBuffer> use_ew =
                     have_w ? ewb : sc->_priv[MESH_SC_PRIV_EW];
                 id<MTLBuffer> use_dg =
@@ -6275,17 +6313,17 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                 id<MTLBuffer> use_ar =
                     have_w ? arb : sc->_priv[MESH_SC_PRIV_AR];
                 if (!have_w) {
-                    enc_ddg_core(enc1, ctx->cache, topo, vb, 0u, use_ew, 0u,
+                    enc_ddg_core(enc1, lazy_cache_get(ctx), topo, vb, 0u, use_ew, 0u,
                                  use_dg, 0u, use_ar, 0u, nil, 0u, nil, 0u, nil,
                                  0u, nil, 0u, sc, 0u, nv, cot_clamp, 0, 0,
                                  NULL);
                 }
                 id<MTLBuffer> u_b = sc->_priv[MESH_SC_PRIV_W6];
                 id<MTLBuffer> rhs_p = sc->_priv[MESH_SC_PRIV_W1];
-                enc_zero_f32(enc1, ctx->cache, u_b, 0u, nv);
-                enc_zero_f32(enc1, ctx->cache, rhs_p, 0u, nv);
+                enc_zero_f32(enc1, lazy_cache_get(ctx), u_b, 0u, nv);
+                enc_zero_f32(enc1, lazy_cache_get(ctx), rhs_p, 0u, nv);
                 if (explicit_dt <= 0.0f) {
-                    [enc1 setComputePipelineState:ctx->cache->geo_hmean_part];
+                    [enc1 setComputePipelineState:lazy_cache_get(ctx)->geo_hmean_part];
                     [enc1 setBuffer:topo->adj_ptr_b offset:0u atIndex:0u];
                     [enc1 setBuffer:topo->adj_col_b offset:0u atIndex:1u];
                     [enc1 setBuffer:vb offset:0u atIndex:2u];
@@ -6295,7 +6333,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                     [enc1 dispatchThreadgroups:MTLSizeMake(ng_v, 1u, 1u)
                          threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
                 }
-                [enc1 setComputePipelineState:ctx->cache->geo_prep_heat];
+                [enc1 setComputePipelineState:lazy_cache_get(ctx)->geo_prep_heat];
                 [enc1 setBuffer:sc->_priv[MESH_SC_PRIV_PARTA] offset:0u atIndex:0u];
                 [enc1 setBuffer:srcb offset:0u atIndex:1u];
                 [enc1 setBuffer:use_ar offset:0u atIndex:2u];
@@ -6306,16 +6344,16 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                 [enc1 setBytes:&gp length:sizeof gp atIndex:7u];
                 [enc1 dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
                      threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                enc_pcg_core(enc1, ctx->cache, topo, use_ew, 0u, use_dg, 0u,
+                enc_pcg_core(enc1, lazy_cache_get(ctx), topo, use_ew, 0u, use_dg, 0u,
                              use_ar, 0u, nil, 0u, rhs_p, 0u, u_b, 0u, sc, 1u,
                              1.0f, 1.0f, UINT32_MAX, 1u, max_heat, rtol,
                              fixed_it, 0);
-                [enc1 setComputePipelineState:ctx->cache->geo_save_heat];
+                [enc1 setComputePipelineState:lazy_cache_get(ctx)->geo_save_heat];
                 [enc1 setBuffer:sc->_priv[MESH_SC_PRIV_PCG_ST] offset:0u atIndex:0u];
                 [enc1 setBuffer:sc->_priv[MESH_SC_PRIV_META] offset:0u atIndex:1u];
                 [enc1 dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
                      threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
-                [enc1 setComputePipelineState:ctx->cache->geo_face_grad];
+                [enc1 setComputePipelineState:lazy_cache_get(ctx)->geo_face_grad];
                 [enc1 setBuffer:topo->faces_b offset:0u atIndex:0u];
                 [enc1 setBuffer:vb offset:0u atIndex:1u];
                 [enc1 setBuffer:u_b offset:0u atIndex:2u];
@@ -6324,7 +6362,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                 [enc1 setBytes:&gp length:sizeof gp atIndex:5u];
                 [enc1 dispatchThreadgroups:MTLSizeMake(ntg_f > 0u ? ntg_f : 1u, 1u, 1u)
                      threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                enc_finalize(enc1, ctx->cache, sc, 1u, 1u, 0u, nil, 0u, 1);
+                enc_finalize(enc1, lazy_cache_get(ctx), sc, 1u, 1u, 0u, nil, 0u, 1);
                 [enc1 endEncoding];
 
                 double gns1 = 0.0;
@@ -6356,7 +6394,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                [enc2 setComputePipelineState:ctx->cache->geo_vert_div];
+                [enc2 setComputePipelineState:lazy_cache_get(ctx)->geo_vert_div];
                 [enc2 setBuffer:topo->vf_ptr_b offset:0u atIndex:0u];
                 [enc2 setBuffer:topo->vf_fc_b offset:0u atIndex:1u];
                 [enc2 setBuffer:topo->faces_b offset:0u atIndex:2u];
@@ -6369,7 +6407,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                 const uint32_t ntg_g = (g_v + MESH_TG - 1u) / MESH_TG;
                 [enc2 dispatchThreadgroups:MTLSizeMake(ntg_g > 0u ? ntg_g : 1u, 1u, 1u)
                      threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                enc_finalize(enc2, ctx->cache, sc, 1u, 1u, 0u, nil, 0u, 1);
+                enc_finalize(enc2, lazy_cache_get(ctx), sc, 1u, 1u, 0u, nil, 0u, 1);
                 [enc2 endEncoding];
 
                 const uint64_t sig =
@@ -6414,12 +6452,12 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_zero_f32(enc3, ctx->cache, distb, 0u, nv);
-                enc_pcg_core(enc3, ctx->cache, topo, use_ew, 0u, use_dg, 0u,
+                enc_zero_f32(enc3, lazy_cache_get(ctx), distb, 0u, nv);
+                enc_pcg_core(enc3, lazy_cache_get(ctx), topo, use_ew, 0u, use_dg, 0u,
                              use_ar, 0u, nil, 0u, rhs_sh, 0u, distb, 0u, sc, 1u,
                              p_reg, 1.0f, UINT32_MAX, (p_reg == 0.0f) ? 2u : 0u,
                              max_pois, rtol, fixed_it, 0);
-                [enc3 setComputePipelineState:ctx->cache->geo_min_src];
+                [enc3 setComputePipelineState:lazy_cache_get(ctx)->geo_min_src];
                 [enc3 setBuffer:srcb offset:0u atIndex:0u];
                 [enc3 setBuffer:distb offset:0u atIndex:1u];
                 [enc3 setBuffer:sc->_priv[MESH_SC_PRIV_META] offset:0u atIndex:2u];
@@ -6427,14 +6465,14 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
                 [enc3 setBytes:&gp length:sizeof gp atIndex:4u];
                 [enc3 dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
                      threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                [enc3 setComputePipelineState:ctx->cache->geo_shift];
+                [enc3 setComputePipelineState:lazy_cache_get(ctx)->geo_shift];
                 [enc3 setBuffer:distb offset:0u atIndex:0u];
                 [enc3 setBuffer:sc->_priv[MESH_SC_PRIV_META] offset:0u atIndex:1u];
                 [enc3 setBuffer:sc->_priv[MESH_SC_PRIV_ERR] offset:0u atIndex:2u];
                 [enc3 setBytes:&gp length:sizeof gp atIndex:3u];
                 [enc3 dispatchThreadgroups:MTLSizeMake(ntg_v > 0u ? ntg_v : 1u, 1u, 1u)
                      threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                enc_finalize(enc3, ctx->cache, sc, 4u, 1u, 0u, nil, 0u, 1);
+                enc_finalize(enc3, lazy_cache_get(ctx), sc, 4u, 1u, 0u, nil, 0u, 1);
                 [enc3 endEncoding];
 
                 double gns3 = 0.0;
@@ -6484,7 +6522,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_geodesic_core(enc, ctx->cache, topo, vb, 0u, ewb, 0u, dgb, 0u, arb,
+        enc_geodesic_core(enc, lazy_cache_get(ctx), topo, vb, 0u, ewb, 0u, dgb, 0u, arb,
                           0u, n_sources, srcb, 0u, distb, 0u, nil, 0u, 1, sc,
                           params);
         [enc endEncoding];
@@ -6583,7 +6621,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                 rotb != nil ? (float *)rotb.contents : NULL, params, info);
         }
 
-        st = check_arap_psos(ctx->cache);
+        st = check_arap_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
         const uint32_t n_iters =
             (params != NULL && params->n_iters > 0u) ? params->n_iters : 10u;
@@ -6743,7 +6781,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                         fst = BM_ERR_METAL;
                         break;
                     }
-                    enc_zero_u32(enc1, ctx->cache, sc->_priv[MESH_SC_PRIV_ERR],
+                    enc_zero_u32(enc1, lazy_cache_get(ctx), sc->_priv[MESH_SC_PRIV_ERR],
                                  4u);
                     gpu_mesh_arap_p ap;
                     memset(&ap, 0, sizeof ap);
@@ -6753,7 +6791,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                     ap.n_groups = ng_v;
                     ap.n_tg_v = ntg_v;
                     ap.iter_idx = 0xffffffffu; // unconditional
-                    [enc1 setComputePipelineState:ctx->cache->arap_local_svd];
+                    [enc1 setComputePipelineState:lazy_cache_get(ctx)->arap_local_svd];
                     [enc1 setBuffer:topo->adj_ptr_b offset:0u atIndex:0u];
                     [enc1 setBuffer:topo->adj_col_b offset:0u atIndex:1u];
                     [enc1 setBuffer:vrb offset:0u atIndex:2u];
@@ -6765,7 +6803,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                     [enc1 setBytes:&ap length:sizeof ap atIndex:8u];
                     [enc1 dispatchThreadgroups:MTLSizeMake(ntg_g > 0u ? ntg_g : 1u, 1u, 1u)
                          threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                    enc_finalize(enc1, ctx->cache, sc, 1u, 1u, 0u, nil, 0u, 1);
+                    enc_finalize(enc1, lazy_cache_get(ctx), sc, 1u, 1u, 0u, nil, 0u, 1);
                     [enc1 endEncoding];
 
                     const uint64_t sig =
@@ -6817,7 +6855,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                     ap.v_count = nv;
                     ap.iter_idx = 0xffffffffu;
                     id<MTLBuffer> rhs_p = sc->_priv[MESH_SC_PRIV_W1];
-                    [enc2 setComputePipelineState:ctx->cache->arap_build_rhs];
+                    [enc2 setComputePipelineState:lazy_cache_get(ctx)->arap_build_rhs];
                     [enc2 setBuffer:topo->adj_ptr_b offset:0u atIndex:0u];
                     [enc2 setBuffer:topo->adj_col_b offset:0u atIndex:1u];
                     [enc2 setBuffer:vrb offset:0u atIndex:2u];
@@ -6830,7 +6868,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                     [enc2 setBytes:&ap length:sizeof ap atIndex:9u];
                     [enc2 dispatchThreadgroups:MTLSizeMake(ntg_v > 0u ? ntg_v : 1u, 1u, 1u)
                          threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
-                    enc_pcg_core(enc2, ctx->cache, topo, use_ew, 0u, use_dg, 0u,
+                    enc_pcg_core(enc2, lazy_cache_get(ctx), topo, use_ew, 0u, use_dg, 0u,
                                  nil, 0u, fxb, 0u, rhs_p, 0u, vob, 0u, sc, 3u,
                                  0.0f, 1.0f, UINT32_MAX, 0u, max_pcg, pcg_rtol,
                                  fixed_it, 0);
@@ -6838,7 +6876,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                         (en_rtol > 0.0 ||
                          (iter + 1u == n_iters && info != NULL));
                     if (need_en) {
-                        [enc2 setComputePipelineState:ctx->cache
+                        [enc2 setComputePipelineState:lazy_cache_get(ctx)
                                                           ->arap_energy_part];
                         [enc2 setBuffer:topo->adj_ptr_b offset:0u atIndex:0u];
                         [enc2 setBuffer:topo->adj_col_b offset:0u atIndex:1u];
@@ -6852,7 +6890,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
                         [enc2 dispatchThreadgroups:MTLSizeMake(ng_v, 1u, 1u)
                              threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
                     }
-                    enc_finalize(enc2, ctx->cache, sc,
+                    enc_finalize(enc2, lazy_cache_get(ctx), sc,
                                  need_en ? 6u : 3u, ng_v, 0u, nil, 0u, 1);
                     [enc2 endEncoding];
                     double gns2 = 0.0;
@@ -6938,7 +6976,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_arap_core(enc, ctx->cache, topo, vrb, 0u, vib, 0u, ewb, 0u, dgb, 0u,
+        enc_arap_core(enc, lazy_cache_get(ctx), topo, vrb, 0u, vib, 0u, ewb, 0u, dgb, 0u,
                       fxb, 0u, hpb, 0u, vob, 0u, rotb, 0u, nil, 0u, 1, sc,
                       params);
         [enc endEncoding];

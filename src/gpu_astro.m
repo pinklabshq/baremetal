@@ -2138,6 +2138,32 @@ struct bm_gpu_astro {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_astro_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static astro_gpu_cache *lazy_cache_build(bm_gpu_astro *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    astro_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_astro_build_lock);
+    if (c->cache == NULL) {
+        astro_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    astro_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_astro_build_lock);
+    return out;
+}
+
+static astro_gpu_cache *lazy_cache_get(const bm_gpu_astro *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_astro *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_astro *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + ASTRO_SPIN_TIMEOUT_NS;
@@ -2409,8 +2435,6 @@ bm_status bm_gpu_astro_create(void *device, void *queue, bm_astro_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        astro_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         bm_gpu_astro *eng = (bm_gpu_astro *)calloc(1u, sizeof *eng);
         if (eng == NULL) {
             set_msg(message, message_size, "out of memory for bm_gpu_astro");
@@ -2420,7 +2444,6 @@ bm_status bm_gpu_astro_create(void *device, void *queue, bm_astro_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = [[BmAstroScratch alloc] init];
         eng->encode_pool = [[BmAstroScratchPool alloc] init];
         if (eng->sync_scratch == nil || eng->encode_pool == nil ||
@@ -2435,6 +2458,15 @@ bm_status bm_gpu_astro_create(void *device, void *queue, bm_astro_mode mode,
             return BM_ERR_MEMORY;
         }
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_ASTRO_CPU && mode != BM_ASTRO_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_astro_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2716,7 +2748,8 @@ static bm_status encode_op(bm_gpu_astro *eng, id<MTLCommandBuffer> cb,
                            uint32_t count, int need_stats,
                            id<MTLBuffer> sum_b, size_t sum_off)
 {
-    astro_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    astro_gpu_cache *c = lazy_cache_get(eng);
     bm_status st = check_common_psos(c, sum_b != nil);
     if (st != BM_OK) return st;
     if (!ensure_state(sc, eng->dev) ||

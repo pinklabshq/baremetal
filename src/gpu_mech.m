@@ -4751,6 +4751,32 @@ struct bm_gpu_mech {
     uint32_t next_evict[MECHOP_COUNT];
 };
 
+static pthread_mutex_t g_mech_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static mech_gpu_cache *lazy_cache_build(bm_gpu_mech *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    mech_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_mech_build_lock);
+    if (c->cache == NULL) {
+        mech_gpu_cache *built = get_mech_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    mech_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_mech_build_lock);
+    return out;
+}
+
+static mech_gpu_cache *lazy_cache_get(const bm_gpu_mech *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_mech *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t mech_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                       uint64_t c, uint64_t d)
 {
@@ -4980,8 +5006,6 @@ bm_status bm_gpu_mech_create(void *device, void *queue, bm_mech_mode mode,
         set_msg(message, message_size, "command queue device mismatch");
         return BM_ERR_ARG;
     }
-    mech_gpu_cache *cache = get_mech_gpu_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmMechScratchPool *pool = [[BmMechScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "failed to allocate scratch pool");
@@ -4994,11 +5018,19 @@ bm_status bm_gpu_mech_create(void *device, void *queue, bm_mech_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_MECH_CPU && mode != BM_MECH_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_mech_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -5110,6 +5142,7 @@ static bm_status frame3d_encode_range(
     const bm_mech_frame3d_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_nodes, M = params->n_elems;
     uint32_t D = 6u * N;
     size_t d2 = (size_t)D * D;
@@ -5127,7 +5160,7 @@ static bm_status frame3d_encode_range(
     need.sh[SH_STAT] = sizeof(MechStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const mech_gpu_cache *c = ctx->cache;
+    const mech_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sg32 ? K_FRAME3D_SG32 : K_FRAME3D_SOLVE;
     uint32_t tg_sz = use_sg32 ? 32u : 128u;
     if (!pso_fits(c, K_FRAME3D_VAL, 256u) ||
@@ -5572,6 +5605,7 @@ static bm_status plate_encode_core(
     bm_mech_buf shears_out, bm_mech_buf summary,
     const bm_mech_plate_params *params, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = params->nx, ny = params->ny;
     size_t nn = (size_t)nx * ny, nd = 3u * nn;
     uint32_t gx = div_up(nx, 16u), gy = div_up(ny, 16u);
@@ -5652,7 +5686,7 @@ static bm_status plate_encode_core(
     need.sh[SH_STAT] = sizeof(MechStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const mech_gpu_cache *c = ctx->cache;
+    const mech_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits_sg32(c, K_PLATE_INIT, 256u) ||
         !pso_fits_sg32(c, K_PLATE_AP, 256u) ||
         !pso_fits_sg32(c, K_PLATE_UPD_UR, 256u) ||
@@ -6024,6 +6058,7 @@ static bm_status seismic_encode_range(
     const bm_mech_seismic_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, Ns = params->n_stories, Nt = params->n_steps;
     int sh = (params->flags & BM_MECH_SEISMIC_FLAG_SHARED_AG) != 0u;
     int use_fast = (Ns <= 12u);
@@ -6044,7 +6079,7 @@ static bm_status seismic_encode_range(
     need.sh[SH_STAT] = sizeof(MechStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const mech_gpu_cache *c = ctx->cache;
+    const mech_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_fast ? K_SEIS_FAST : K_SEIS_GEN;
     if (!pso_fits(c, K_SEIS_VAL, 256u) ||
         !pso_fits(c, K_SEIS_TRANSPOSE_AG, 256u) ||
@@ -6398,6 +6433,7 @@ static bm_status buckling_encode_range(
     const bm_mech_buckling_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_dofs;
     uint32_t Nm = params->n_modes == 0u ? N : params->n_modes;
     int use_sg32 = (N <= 32u);
@@ -6413,7 +6449,7 @@ static bm_status buckling_encode_range(
     need.sh[SH_STAT] = sizeof(MechStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const mech_gpu_cache *c = ctx->cache;
+    const mech_gpu_cache *c = lazy_cache_get(ctx);
     int k_solve = use_sg32 ? K_BUCK_SG32 : K_BUCK_TG64;
     if (!pso_fits(c, K_BUCK_VAL, 256u) ||
         !pso_fits_sg32(c, k_solve, use_sg32 ? 32u : 64u) ||
@@ -6720,6 +6756,7 @@ static bm_status topopt_encode_core(
     bm_mech_buf comp_history_out, bm_mech_buf summary,
     const bm_mech_topopt_params *params, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = params->nx, ny = params->ny, nz = params->nz;
     uint32_t dim = nz == 1u ? 2u : 3u;
     uint32_t nnx = nx + 1u, nny = ny + 1u, nnz = nz == 1u ? 1u : nz + 1u;
@@ -6754,7 +6791,7 @@ static bm_status topopt_encode_core(
     if (dim == 2u) bm_mech_build_q4_k0((double)params->poisson_nu, (float *)sc->_sh[SH_K0].contents);
     else bm_mech_build_h8_k0((double)params->poisson_nu, (float *)sc->_sh[SH_K0].contents);
 
-    const mech_gpu_cache *c = ctx->cache;
+    const mech_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits_sg32(c, K_TOP_INIT, 256u) ||
         !pso_fits_sg32(c, dim == 2u ? K_TOP_AP2D : K_TOP_AP3D, 256u) ||
         !pso_fits_sg32(c, K_TOP_UPD_UR, 256u) ||
@@ -7283,6 +7320,7 @@ static bm_status resp_spec_encode_range(
     const bm_mech_resp_spec_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, Nt = params->n_steps, Np = params->n_periods;
     uint32_t Nm = params->n_modes;
 
@@ -7296,7 +7334,7 @@ static bm_status resp_spec_encode_range(
     need.sh[SH_STAT] = sizeof(MechStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const mech_gpu_cache *c = ctx->cache;
+    const mech_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_RESP_VAL, 256u) || !pso_fits(c, K_RESP_PREP, 128u) ||
         !pso_fits(c, K_RESP_SOLVE, 128u) || !pso_fits(c, K_RESP_CQC, 128u) ||
         !pso_fits(c, K_SUMMARY_F32, 256u)) {

@@ -3925,6 +3925,32 @@ struct bm_gpu_bigint {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_bigint_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static bg_gpu_cache *lazy_cache_build(bm_gpu_bigint *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    bg_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_bigint_build_lock);
+    if (c->cache == NULL) {
+        bg_gpu_cache *built = get_bg_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    bg_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_bigint_build_lock);
+    return out;
+}
+
+static bg_gpu_cache *lazy_cache_get(const bm_gpu_bigint *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_bigint *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_bigint *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + BG_GPU_SPIN_TIMEOUT_NS;
@@ -4093,8 +4119,6 @@ bm_status bm_gpu_bigint_create(void *device, void *queue, bm_bigint_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        bg_gpu_cache *cache = get_bg_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmBgScratch *sync_sc = [[BmBgScratch alloc] init];
         BmBgScratchPool *pool = [[BmBgScratchPool alloc] init];
@@ -4113,11 +4137,19 @@ bm_status bm_gpu_bigint_create(void *device, void *queue, bm_bigint_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_BIGINT_CPU && mode != BM_BIGINT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_bigint_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -5402,6 +5434,7 @@ bm_status bm_gpu_bigint_mul_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                        bm_bigint_buf out, uint32_t batch,
                                        bm_bigint_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || n_a == 0u || n_b == 0u || batch == 0u) {
         return BM_ERR_ARG;
     }
@@ -5442,7 +5475,7 @@ bm_status bm_gpu_bigint_mul_u32_encode(bm_gpu_bigint *ctx, void *cb,
                           (size_t)bb))) {
             return BM_ERR_ARG;
         }
-        if (!mul_psos_ok(ctx->cache, (uint32_t)n_out)) return BM_ERR_METAL;
+        if (!mul_psos_ok(lazy_cache_get(ctx), (uint32_t)n_out)) return BM_ERR_METAL;
         const int is_sq = (ba == bb_buf && a.off == b.off && n_a == n_b);
         bg_need need;
         memset(&need, 0, sizeof need);
@@ -5459,11 +5492,11 @@ bm_status bm_gpu_bigint_mul_u32_encode(bm_gpu_bigint *ctx, void *cb,
             return BM_ERR_METAL;
         }
         uint32_t ntt_n = 0u;
-        enc_mul_into(enc, ctx->cache, sc, ba, (uint32_t)(a.off >> 2), n_a,
+        enc_mul_into(enc, lazy_cache_get(ctx), sc, ba, (uint32_t)(a.off >> 2), n_a,
                      bb_buf, (uint32_t)(b.off >> 2), n_b, bo,
                      (uint32_t)(out.off >> 2), batch, is_sq, &ntt_n);
         if (bs != nil) {
-            enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bs,
+            enc_write_summary(enc, lazy_cache_get(ctx), sc->_priv[SC_CTL], bs,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
                               batch, (uint32_t)n_out, 0u, ntt_n, 0u, 0u, 1u);
         }
@@ -5482,6 +5515,7 @@ bm_status bm_gpu_bigint_divrem_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                           bm_bigint_buf r_out,
                                           bm_bigint_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || n_a == 0u || n_b == 0u) return BM_ERR_ARG;
     if (n_a > BM_BIGINT_MAX_DIV_LIMBS || n_b > BM_BIGINT_MAX_DIV_LIMBS) {
         return BM_ERR_RANGE;
@@ -5515,7 +5549,7 @@ bm_status bm_gpu_bigint_divrem_u32_encode(bm_gpu_bigint *ctx, void *cb,
              bufs_overlap(bs, summary.off, BG_SUM_BYTES, bb_buf, b.off, bb))) {
             return BM_ERR_ARG;
         }
-        if (!divrem_psos_ok(ctx->cache, n_a, n_b)) return BM_ERR_METAL;
+        if (!divrem_psos_ok(lazy_cache_get(ctx), n_a, n_b)) return BM_ERR_METAL;
         bg_need need;
         memset(&need, 0, sizeof need);
         divrem_scratch_need(&need, n_a, n_b);
@@ -5531,12 +5565,12 @@ bm_status bm_gpu_bigint_divrem_u32_encode(bm_gpu_bigint *ctx, void *cb,
             return BM_ERR_METAL;
         }
         uint32_t steps = 0u;
-        enc_divrem_into(enc, ctx->cache, sc, ba, (uint32_t)(a.off >> 2), n_a,
+        enc_divrem_into(enc, lazy_cache_get(ctx), sc, ba, (uint32_t)(a.off >> 2), n_a,
                         bb_buf, (uint32_t)(b.off >> 2), n_b, bq,
                         (uint32_t)(q_out.off >> 2), br,
                         (uint32_t)(r_out.off >> 2), &steps);
         if (bs != nil) {
-            enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bs,
+            enc_write_summary(enc, lazy_cache_get(ctx), sc->_priv[SC_CTL], bs,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
                               1u, n_a, 1u, steps, 0u, 0u, 1u);
         }
@@ -5554,6 +5588,7 @@ bm_status bm_gpu_bigint_isqrt_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                          bm_bigint_buf r_out,
                                          bm_bigint_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || n_a == 0u) return BM_ERR_ARG;
     if (n_a > BM_BIGINT_MAX_ISQRT_LIMBS) return BM_ERR_RANGE;
     const uint32_t n_s = bm_bigint_isqrt_s_limbs(n_a);
@@ -5586,7 +5621,7 @@ bm_status bm_gpu_bigint_isqrt_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                             br_out, r_out.off, rb)))) {
             return BM_ERR_ARG;
         }
-        if (!isqrt_psos_ok(ctx->cache, n_a)) return BM_ERR_METAL;
+        if (!isqrt_psos_ok(lazy_cache_get(ctx), n_a)) return BM_ERR_METAL;
         bg_need need;
         memset(&need, 0, sizeof need);
         isqrt_scratch_need(&need, n_a);
@@ -5602,11 +5637,11 @@ bm_status bm_gpu_bigint_isqrt_u32_encode(bm_gpu_bigint *ctx, void *cb,
             return BM_ERR_METAL;
         }
         uint32_t steps = 0u;
-        enc_isqrt_into(enc, ctx->cache, sc, ba, (uint32_t)(a.off >> 2), n_a,
+        enc_isqrt_into(enc, lazy_cache_get(ctx), sc, ba, (uint32_t)(a.off >> 2), n_a,
                        bs_out, (uint32_t)(s_out.off >> 2), br_out,
                        br_out != nil ? (uint32_t)(r_out.off >> 2) : 0u, &steps);
         if (bsum != nil) {
-            enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bsum,
+            enc_write_summary(enc, lazy_cache_get(ctx), sc->_priv[SC_CTL], bsum,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
                               1u, n_s, 0u, steps, 0u, 0u, 1u);
         }
@@ -5624,6 +5659,7 @@ bm_status bm_gpu_bigint_modexp_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                           uint32_t batch, uint32_t n_limbs,
                                           bm_bigint_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || batch == 0u) return BM_ERR_ARG;
     if ((n_limbs != 16u && n_limbs != 32u && n_limbs != 64u &&
          n_limbs != 128u) ||
@@ -5667,9 +5703,9 @@ bm_status bm_gpu_bigint_modexp_u32_encode(bm_gpu_bigint *ctx, void *cb,
         }
         uint32_t iptg = 4u;
         const int mk = modexp_kernel_for(n_limbs, &iptg);
-        if (!pso_fits(ctx->cache, mk, 128u) ||
-            !pso_fits(ctx->cache, K_ZERO_U32, 4u) ||
-            !pso_fits(ctx->cache, K_WRITE_SUM, 1u)) {
+        if (!pso_fits(lazy_cache_get(ctx), mk, 128u) ||
+            !pso_fits(lazy_cache_get(ctx), K_ZERO_U32, 4u) ||
+            !pso_fits(lazy_cache_get(ctx), K_WRITE_SUM, 1u)) {
             return BM_ERR_METAL;
         }
         bg_need need;
@@ -5687,11 +5723,11 @@ bm_status bm_gpu_bigint_modexp_u32_encode(bm_gpu_bigint *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_modexp_into(enc, ctx->cache, sc, ba, (uint32_t)(a.off >> 2), be,
+        enc_modexp_into(enc, lazy_cache_get(ctx), sc, ba, (uint32_t)(a.off >> 2), be,
                         (uint32_t)(e.off >> 2), bm, (uint32_t)(m.off >> 2), bo,
                         (uint32_t)(out.off >> 2), batch, n_limbs);
         if (bsum != nil) {
-            enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bsum,
+            enc_write_summary(enc, lazy_cache_get(ctx), sc->_priv[SC_CTL], bsum,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
                               batch, n_limbs, 1u, 4u, 0u, 0u, 1u);
         }
@@ -5709,6 +5745,7 @@ bm_status bm_gpu_bigint_gcd_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                        bm_bigint_buf inv_out, uint32_t batch,
                                        uint32_t n_limbs, bm_bigint_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || batch == 0u) return BM_ERR_ARG;
     if (n_limbs < BM_BIGINT_GCD_MIN_LIMBS ||
         n_limbs > BM_BIGINT_GCD_MAX_LIMBS || batch > BM_BIGINT_MAX_BATCH) {
@@ -5763,9 +5800,9 @@ bm_status bm_gpu_bigint_gcd_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                                             : K_GCD_EXT);
         const uint32_t tg =
             (gk == K_GCD_W8) ? 256u : ((gk == K_GCD_W16) ? 128u : 32u);
-        if (!pso_fits(ctx->cache, gk, tg) ||
-            !pso_fits(ctx->cache, K_ZERO_U32, 4u) ||
-            !pso_fits(ctx->cache, K_WRITE_SUM, 1u)) {
+        if (!pso_fits(lazy_cache_get(ctx), gk, tg) ||
+            !pso_fits(lazy_cache_get(ctx), K_ZERO_U32, 4u) ||
+            !pso_fits(lazy_cache_get(ctx), K_WRITE_SUM, 1u)) {
             return BM_ERR_METAL;
         }
         bg_need need;
@@ -5783,12 +5820,12 @@ bm_status bm_gpu_bigint_gcd_u32_encode(bm_gpu_bigint *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_gcd_into(enc, ctx->cache, sc, ba, (uint32_t)(a.off >> 2), bb,
+        enc_gcd_into(enc, lazy_cache_get(ctx), sc, ba, (uint32_t)(a.off >> 2), bb,
                      (uint32_t)(b.off >> 2), bg, (uint32_t)(g_out.off >> 2), bi,
                      bi != nil ? (uint32_t)(inv_out.off >> 2) : 0u, batch,
                      n_limbs);
         if (bsum != nil) {
-            enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bsum,
+            enc_write_summary(enc, lazy_cache_get(ctx), sc->_priv[SC_CTL], bsum,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
                               batch, n_limbs, 0u, 0u, 1u, 0u, 1u);
         }
@@ -5806,6 +5843,7 @@ bm_status bm_gpu_bigint_is_prime_u32_encode(bm_gpu_bigint *ctx, void *cb,
                                             uint32_t witnesses, uint32_t flags,
                                             bm_bigint_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || batch == 0u) return BM_ERR_ARG;
     if (n_limbs < BM_BIGINT_PRIME_MIN_LIMBS ||
         n_limbs > BM_BIGINT_PRIME_MAX_LIMBS ||
@@ -5839,7 +5877,7 @@ bm_status bm_gpu_bigint_is_prime_u32_encode(bm_gpu_bigint *ctx, void *cb,
                           (size_t)a_bytes))) {
             return BM_ERR_ARG;
         }
-        if (!prime_psos_ok(ctx->cache, n_limbs, flags)) return BM_ERR_METAL;
+        if (!prime_psos_ok(lazy_cache_get(ctx), n_limbs, flags)) return BM_ERR_METAL;
         bg_need need;
         memset(&need, 0, sizeof need);
         need.priv[SC_CTL] = 64u;
@@ -5860,10 +5898,10 @@ bm_status bm_gpu_bigint_is_prime_u32_encode(bm_gpu_bigint *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_is_prime_into(enc, ctx->cache, sc, ba, (uint32_t)(a.off >> 2), bo,
+        enc_is_prime_into(enc, lazy_cache_get(ctx), sc, ba, (uint32_t)(a.off >> 2), bo,
                           (uint32_t)out.off, batch, n_limbs, witnesses, flags);
         if (bsum != nil) {
-            enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bsum,
+            enc_write_summary(enc, lazy_cache_get(ctx), sc->_priv[SC_CTL], bsum,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
                               batch, n_limbs, 0u, 0u, 1u, 3u, 1u);
         }
@@ -5969,7 +6007,7 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return bm_cpu_bigint_mul_u32(pa, n_a, pb, n_b, po, batch, params,
                                          info);
         }
-        if (!mul_psos_ok(ctx->cache, (uint32_t)n_out)) return BM_ERR_METAL;
+        if (!mul_psos_ok(lazy_cache_get(ctx), (uint32_t)n_out)) return BM_ERR_METAL;
 
         // BM_BIGINT_HETERO: batched split OR large single-product 3-prime split
         if (eff == BM_BIGINT_HETERO && batch > 1u) {
@@ -6008,7 +6046,7 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                     return BM_ERR_METAL;
                 }
                 uint32_t ntt_n = 0u;
-                enc_mul_into(enc, ctx->cache, ctx->sync_scratch, ba,
+                enc_mul_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                              (uint32_t)(a.off >> 2), n_a, bb_buf,
                              (uint32_t)(b.off >> 2), n_b, bo,
                              (uint32_t)(out.off >> 2), g_cnt, is_sq, &ntt_n);
@@ -6117,12 +6155,12 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_ntt_prime_large(enc1, ctx->cache, ctx->sync_scratch, ba,
+                enc_ntt_prime_large(enc1, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                                     (uint32_t)(a.off >> 2), n_a, bb_buf,
                                     (uint32_t)(b.off >> 2), n_b,
                                     ctx->sync_scratch->_priv[SC_Z0], N, 0,
                                     is_sq);
-                enc_ntt_prime_large(enc1, ctx->cache, ctx->sync_scratch, ba,
+                enc_ntt_prime_large(enc1, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                                     (uint32_t)(a.off >> 2), n_a, bb_buf,
                                     (uint32_t)(b.off >> 2), n_b,
                                     ctx->sync_scratch->_priv[SC_Z1], N, 1,
@@ -6170,7 +6208,7 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                         pthread_mutex_unlock(&ctx->lock);
                         return BM_ERR_METAL;
                     }
-                    enc_crt_large(enc2, ctx->cache, ctx->sync_scratch,
+                    enc_crt_large(enc2, lazy_cache_get(ctx), ctx->sync_scratch,
                                   ctx->sync_scratch->_priv[SC_Z0],
                                   ctx->sync_scratch->_priv[SC_Z1],
                                   ctx->sync_scratch->_sh[SH_Z2], bo,
@@ -6229,7 +6267,7 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                 return BM_ERR_METAL;
             }
             uint32_t ntt_n = 0u;
-            enc_mul_into(enc, ctx->cache, ctx->sync_scratch, ba,
+            enc_mul_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                          (uint32_t)(a.off >> 2), n_a, bb_buf,
                          (uint32_t)(b.off >> 2), n_b, bo,
                          (uint32_t)(out.off >> 2), 1u, is_sq, &ntt_n);
@@ -6283,7 +6321,7 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return BM_ERR_METAL;
         }
         uint32_t ntt_n = 0u;
-        enc_mul_into(enc, ctx->cache, ctx->sync_scratch, ba,
+        enc_mul_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                      (uint32_t)(a.off >> 2), n_a, bb_buf,
                      (uint32_t)(b.off >> 2), n_b, bo, (uint32_t)(out.off >> 2),
                      batch, is_sq, &ntt_n);
@@ -6353,7 +6391,7 @@ bm_status bm_gpu_bigint_divrem_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return bm_cpu_bigint_divrem_u32(pa, n_a, pb, n_b, pq, pr, params,
                                             info);
         }
-        if (!divrem_psos_ok(ctx->cache, n_a, n_b)) return BM_ERR_METAL;
+        if (!divrem_psos_ok(lazy_cache_get(ctx), n_a, n_b)) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
         bg_need need;
@@ -6371,12 +6409,12 @@ bm_status bm_gpu_bigint_divrem_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return BM_ERR_METAL;
         }
         uint32_t steps = 0u;
-        enc_divrem_into(enc, ctx->cache, ctx->sync_scratch, ba,
+        enc_divrem_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                         (uint32_t)(a.off >> 2), n_a, bb_buf,
                         (uint32_t)(b.off >> 2), n_b, bq,
                         (uint32_t)(q_out.off >> 2), br,
                         (uint32_t)(r_out.off >> 2), &steps);
-        enc_write_summary(enc, ctx->cache, ctx->sync_scratch->_priv[SC_CTL],
+        enc_write_summary(enc, lazy_cache_get(ctx), ctx->sync_scratch->_priv[SC_CTL],
                           nil, 0u, ctx->sync_scratch->_sh[SH_STAT], 1u, n_a, 1u,
                           steps, 0u, 0u, 0u);
         [enc endEncoding];
@@ -6451,7 +6489,7 @@ bm_status bm_gpu_bigint_isqrt_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                     : NULL;
             return bm_cpu_bigint_isqrt_u32(pa, n_a, ps, pr, params, info);
         }
-        if (!isqrt_psos_ok(ctx->cache, n_a)) return BM_ERR_METAL;
+        if (!isqrt_psos_ok(lazy_cache_get(ctx), n_a)) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
         bg_need need;
@@ -6469,7 +6507,7 @@ bm_status bm_gpu_bigint_isqrt_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return BM_ERR_METAL;
         }
         uint32_t steps = 0u;
-        enc_isqrt_into(enc, ctx->cache, ctx->sync_scratch, ba,
+        enc_isqrt_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                        (uint32_t)(a.off >> 2), n_a, bs_out,
                        (uint32_t)(s_out.off >> 2), br_out,
                        br_out != nil ? (uint32_t)(r_out.off >> 2) : 0u, &steps);
@@ -6548,9 +6586,9 @@ bm_status bm_gpu_bigint_modexp_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
         }
         uint32_t iptg = 4u;
         const int mk = modexp_kernel_for(n_limbs, &iptg);
-        if (!pso_fits(ctx->cache, mk, 128u) ||
-            !pso_fits(ctx->cache, K_ZERO_U32, 4u) ||
-            !pso_fits(ctx->cache, K_WRITE_SUM, 1u)) {
+        if (!pso_fits(lazy_cache_get(ctx), mk, 128u) ||
+            !pso_fits(lazy_cache_get(ctx), K_ZERO_U32, 4u) ||
+            !pso_fits(lazy_cache_get(ctx), K_WRITE_SUM, 1u)) {
             return BM_ERR_METAL;
         }
 
@@ -6592,12 +6630,12 @@ bm_status bm_gpu_bigint_modexp_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_modexp_into(enc, ctx->cache, ctx->sync_scratch, ba,
+                enc_modexp_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                                 (uint32_t)(a.off >> 2), be,
                                 (uint32_t)(e.off >> 2), bm,
                                 (uint32_t)(m.off >> 2), bo,
                                 (uint32_t)(out.off >> 2), g_cnt, n_limbs);
-                enc_write_summary(enc, ctx->cache,
+                enc_write_summary(enc, lazy_cache_get(ctx),
                                   ctx->sync_scratch->_priv[SC_CTL], nil, 0u,
                                   ctx->sync_scratch->_sh[SH_STAT], g_cnt,
                                   n_limbs, 1u, 4u, 0u, 0u, 0u);
@@ -6691,11 +6729,11 @@ bm_status bm_gpu_bigint_modexp_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_modexp_into(enc, ctx->cache, ctx->sync_scratch, ba,
+        enc_modexp_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                         (uint32_t)(a.off >> 2), be, (uint32_t)(e.off >> 2), bm,
                         (uint32_t)(m.off >> 2), bo, (uint32_t)(out.off >> 2),
                         batch, n_limbs);
-        enc_write_summary(enc, ctx->cache, ctx->sync_scratch->_priv[SC_CTL],
+        enc_write_summary(enc, lazy_cache_get(ctx), ctx->sync_scratch->_priv[SC_CTL],
                           nil, 0u, ctx->sync_scratch->_sh[SH_STAT], batch,
                           n_limbs, 1u, 4u, 0u, 0u, 0u);
         [enc endEncoding];
@@ -6792,9 +6830,9 @@ bm_status bm_gpu_bigint_gcd_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                                                             : K_GCD_EXT);
         const uint32_t gtg =
             (gk == K_GCD_W8) ? 256u : ((gk == K_GCD_W16) ? 128u : 32u);
-        if (!pso_fits(ctx->cache, gk, gtg) ||
-            !pso_fits(ctx->cache, K_ZERO_U32, 4u) ||
-            !pso_fits(ctx->cache, K_WRITE_SUM, 1u)) {
+        if (!pso_fits(lazy_cache_get(ctx), gk, gtg) ||
+            !pso_fits(lazy_cache_get(ctx), K_ZERO_U32, 4u) ||
+            !pso_fits(lazy_cache_get(ctx), K_WRITE_SUM, 1u)) {
             return BM_ERR_METAL;
         }
 
@@ -6839,13 +6877,13 @@ bm_status bm_gpu_bigint_gcd_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_gcd_into(enc, ctx->cache, ctx->sync_scratch, ba,
+                enc_gcd_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                              (uint32_t)(a.off >> 2), bb, (uint32_t)(b.off >> 2),
                              bg, (uint32_t)(g_out.off >> 2), bi,
                              bi != nil ? (uint32_t)(inv_out.off >> 2) : 0u,
                              g_cnt, n_limbs);
                 if (info != NULL) {
-                    enc_write_summary(enc, ctx->cache,
+                    enc_write_summary(enc, lazy_cache_get(ctx),
                                       ctx->sync_scratch->_priv[SC_CTL], nil, 0u,
                                       ctx->sync_scratch->_sh[SH_STAT], g_cnt,
                                       n_limbs, 0u, 0u, 1u, 0u, 0u);
@@ -6942,13 +6980,13 @@ bm_status bm_gpu_bigint_gcd_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_gcd_into(enc, ctx->cache, ctx->sync_scratch, ba,
+        enc_gcd_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                      (uint32_t)(a.off >> 2), bb, (uint32_t)(b.off >> 2), bg,
                      (uint32_t)(g_out.off >> 2), bi,
                      bi != nil ? (uint32_t)(inv_out.off >> 2) : 0u, batch,
                      n_limbs);
         if (info != NULL) {
-            enc_write_summary(enc, ctx->cache, ctx->sync_scratch->_priv[SC_CTL],
+            enc_write_summary(enc, lazy_cache_get(ctx), ctx->sync_scratch->_priv[SC_CTL],
                               nil, 0u, ctx->sync_scratch->_sh[SH_STAT], batch,
                               n_limbs, 0u, 0u, 1u, 0u, 0u);
         }
@@ -7022,7 +7060,7 @@ bm_status bm_gpu_bigint_is_prime_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return bm_cpu_bigint_is_prime_u32(pa, po, batch, n_limbs, witnesses,
                                               params, info);
         }
-        if (!prime_psos_ok(ctx->cache, n_limbs, flags)) return BM_ERR_METAL;
+        if (!prime_psos_ok(lazy_cache_get(ctx), n_limbs, flags)) return BM_ERR_METAL;
 
         if (eff == BM_BIGINT_HETERO && batch > 128u) {
             const uint64_t key =
@@ -7064,11 +7102,11 @@ bm_status bm_gpu_bigint_is_prime_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                enc_is_prime_into(enc, ctx->cache, ctx->sync_scratch, ba,
+                enc_is_prime_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                                   (uint32_t)(a.off >> 2), bo, (uint32_t)out.off,
                                   g_cnt, n_limbs, witnesses, flags);
                 if (info != NULL) {
-                    enc_write_summary(enc, ctx->cache,
+                    enc_write_summary(enc, lazy_cache_get(ctx),
                                       ctx->sync_scratch->_priv[SC_CTL], nil, 0u,
                                       ctx->sync_scratch->_sh[SH_STAT], g_cnt,
                                       n_limbs, 0u, 0u, 1u, 3u, 0u);
@@ -7164,11 +7202,11 @@ bm_status bm_gpu_bigint_is_prime_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_is_prime_into(enc, ctx->cache, ctx->sync_scratch, ba,
+        enc_is_prime_into(enc, lazy_cache_get(ctx), ctx->sync_scratch, ba,
                           (uint32_t)(a.off >> 2), bo, (uint32_t)out.off, batch,
                           n_limbs, witnesses, flags);
         if (info != NULL) {
-            enc_write_summary(enc, ctx->cache, ctx->sync_scratch->_priv[SC_CTL],
+            enc_write_summary(enc, lazy_cache_get(ctx), ctx->sync_scratch->_priv[SC_CTL],
                               nil, 0u, ctx->sync_scratch->_sh[SH_STAT], batch,
                               n_limbs, 0u, 0u, 1u, 3u, 0u);
         }

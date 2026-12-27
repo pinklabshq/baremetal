@@ -1529,6 +1529,32 @@ struct bm_gpu_rand {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_rand_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static rand_gpu_cache *lazy_cache_build(bm_gpu_rand *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    rand_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_rand_build_lock);
+    if (c->cache == NULL) {
+        rand_gpu_cache *built = get_rand_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    rand_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_rand_build_lock);
+    return out;
+}
+
+static rand_gpu_cache *lazy_cache_get(const bm_gpu_rand *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_rand *)ctx_in, NULL, 0u);
+}
+
 static uint32_t detect_hetero_cpu_threads(void)
 {
     uint32_t c = 0u;
@@ -1676,7 +1702,8 @@ static bm_status encode_uniform_range(const bm_gpu_rand *eng,
                                       uint64_t start, uint64_t count,
                                       id<MTLBuffer> ob, size_t o_off)
 {
-    const rand_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const rand_gpu_cache *ca = lazy_cache_get(eng);
     const size_t eb = rand_dtype_bytes(desc->dtype);
     const size_t byte_off = o_off + (size_t)start * eb;
 
@@ -1741,7 +1768,8 @@ static bm_status encode_normal_range(const bm_gpu_rand *eng,
                                      uint64_t start, uint64_t count,
                                      id<MTLBuffer> ob, size_t o_off)
 {
-    const rand_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const rand_gpu_cache *ca = lazy_cache_get(eng);
     const size_t eb = rand_dtype_bytes(desc->dtype);
     const size_t byte_off = o_off + (size_t)start * eb;
 
@@ -1810,7 +1838,8 @@ static bm_status encode_sobol_range(const bm_gpu_rand *eng,
                                     uint64_t pt_start, uint64_t pt_count,
                                     id<MTLBuffer> ob, size_t o_off)
 {
-    const rand_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const rand_gpu_cache *ca = lazy_cache_get(eng);
     const size_t eb = rand_dtype_bytes(desc->dtype);
     const size_t byte_off = o_off + (size_t)pt_start * (size_t)desc->dim * eb;
     const uint64_t total = pt_count * (uint64_t)desc->dim;
@@ -1848,7 +1877,8 @@ static bm_status encode_cat_range(const bm_gpu_rand *eng,
                                   id<MTLBuffer> lb, size_t l_off,
                                   id<MTLBuffer> ob, size_t o_off)
 {
-    const rand_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const rand_gpu_cache *ca = lazy_cache_get(eng);
     const uint32_t total_bk = b_count * desc->num_samples;
     uint32_t splits = 1u;
     if (desc->vocab >= 65536u && total_bk < 1024u) {
@@ -1961,7 +1991,8 @@ static bm_status encode_mc_range(const bm_gpu_rand *eng,
                                  id<MTLBuffer> se_b, size_t se_off,
                                  int run_reduce, uint32_t *n_tg_out)
 {
-    const rand_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const rand_gpu_cache *ca = lazy_cache_get(eng);
     const uint32_t tg = clamp_tg(ca->mc_stage1, 256u);
     const uint32_t pair_count = pair_end - pair_start;
     const uint32_t n_tg = pick_mc_ntg(desc->n_options, pair_count, tg);
@@ -2067,10 +2098,6 @@ bm_status bm_gpu_rand_create(void *device, void *queue, bm_rand_mode mode,
             return BM_ERR_ARG;
         }
 
-        rand_gpu_cache *cache = get_rand_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_rand *eng = calloc(1u, sizeof *eng);
         if (eng == NULL) {
@@ -2081,7 +2108,6 @@ bm_status bm_gpu_rand_create(void *device, void *queue, bm_rand_mode mode,
         eng->mode = mode;
         eng->dev = dev;
         eng->queue = q;
-        eng->cache = cache;
         eng->event = [dev newSharedEvent];
         eng->dummy_buf = [dev newBufferWithLength:64u
                                           options:MTLResourceStorageModePrivate];
@@ -2097,6 +2123,15 @@ bm_status bm_gpu_rand_create(void *device, void *queue, bm_rand_mode mode,
             return BM_ERR_METAL;
         }
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_RAND_CPU && mode != BM_RAND_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_rand_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }

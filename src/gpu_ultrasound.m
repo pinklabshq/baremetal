@@ -1932,6 +1932,37 @@ struct bm_gpu_ultrasound {
     uint32_t hnext;
 };
 
+static pthread_mutex_t g_ultrasound_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static BmUsPsoCache *lazy_cache_build(bm_gpu_ultrasound *c, char *msg, size_t msg_sz)
+{
+    if (c == nil) return nil;
+    void *raw = __atomic_load_n((void **)(void *)&c->cache, __ATOMIC_ACQUIRE);
+    BmUsPsoCache *have = (__bridge BmUsPsoCache *)raw;
+    if (have != nil) return have;
+    pthread_mutex_lock(&g_ultrasound_build_lock);
+    if (c->cache == nil) {
+        BmUsPsoCache *built = us_get_cache(c->dev, msg, msg_sz);
+        if (built != nil) {
+            __atomic_store_n((void **)(void *)&c->cache, (__bridge void *)built,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    BmUsPsoCache *out = (__bridge BmUsPsoCache *)__atomic_load_n((void **)(void *)&c->cache,
+                                                   __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ultrasound_build_lock);
+    return out;
+}
+
+static BmUsPsoCache *lazy_cache_get(const bm_gpu_ultrasound *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_ultrasound *)ctx_in, nil, 0u);
+}
+
 static inline uint64_t hetero_key(uint32_t pillar, uint64_t a, uint64_t b,
                                   uint64_t c)
 {
@@ -2150,8 +2181,6 @@ bm_status bm_gpu_ultrasound_create(void *device, void *queue,
             set_msg(message, message_size, "queue belongs to another device");
             return BM_ERR_ARG;
         }
-        BmUsPsoCache *cache = us_get_cache(dev, message, message_size);
-        if (cache == nil) return BM_ERR_METAL;
         bm_gpu_ultrasound *ctx = (bm_gpu_ultrasound *)calloc(1u, sizeof *ctx);
         if (ctx == NULL) {
             set_msg(message, message_size, "out of memory");
@@ -2159,11 +2188,19 @@ bm_status bm_gpu_ultrasound_create(void *device, void *queue,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->mode = mode;
         pthread_mutex_init(&ctx->pool_lock, NULL);
         pthread_mutex_init(&ctx->cal_lock, NULL);
         ctx->pool = [NSMutableArray new];
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_ULTRASOUND_CPU && mode != BM_ULTRASOUND_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == nil) {
+        bm_gpu_ultrasound_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         set_msg(message, message_size, "ok");
         return BM_OK;
@@ -2181,7 +2218,9 @@ void bm_gpu_ultrasound_free(bm_gpu_ultrasound *ctx)
         pthread_mutex_unlock(&ctx->pool_lock);
         pthread_mutex_destroy(&ctx->pool_lock);
         pthread_mutex_destroy(&ctx->cal_lock);
-        ctx->cache = nil;
+        // The cache is owned by the device-keyed table, not by this
+        // context, so clearing the field must not release it.
+        __atomic_store_n((void **)(void *)&ctx->cache, NULL, __ATOMIC_RELEASE);
         ctx->queue = nil;
         ctx->dev = nil;
         free(ctx);
@@ -2475,7 +2514,8 @@ static bm_status das_encode_core(bm_gpu_ultrasound *ctx, id<MTLCommandBuffer> cb
                                  const bm_ultrasound_das_params *p,
                                  uint32_t rows, int need_met)
 {
-    BmUsPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmUsPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_ok(cache->pso[PSO_DAS], 128u) ||
         !pso_ok(cache->pso[PSO_STATS_PART], 256u)) {
         return BM_ERR_METAL;
@@ -2648,7 +2688,8 @@ static bm_status cpwc_encode_core(bm_gpu_ultrasound *ctx, id<MTLCommandBuffer> c
                                   const bm_ultrasound_cpwc_params *p,
                                   uint32_t rows, int need_met)
 {
-    BmUsPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmUsPsoCache *cache = lazy_cache_get(ctx);
     const int mvdr = p->beamformer == BM_ULTRASOUND_BF_MVDR;
     if (!pso_ok(cache->pso[mvdr ? PSO_CPWC_MVDR : PSO_CPWC_DAS], mvdr ? 4u : 128u) ||
         !pso_ok(cache->pso[PSO_STATS_PART], 256u)) {
@@ -2839,7 +2880,8 @@ static bm_status stolt_encode_core(bm_gpu_ultrasound *ctx, id<MTLCommandBuffer> 
                                    const bm_ultrasound_stolt_params *p,
                                    uint32_t frames, int need_met)
 {
-    BmUsPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmUsPsoCache *cache = lazy_cache_get(ctx);
     uint32_t rows = 1024u / p->nx;
     if (rows > 8u) rows = 8u;
     if (rows > p->nt) rows = p->nt;
@@ -3022,7 +3064,8 @@ static bm_status wv_encode_core(bm_gpu_ultrasound *ctx, id<MTLCommandBuffer> cb,
                                 const bm_ultrasound_westervelt_params *p,
                                 uint32_t fields, int need_met)
 {
-    BmUsPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmUsPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_ok(cache->pso[PSO_WV_STEP], 256u) ||
         !pso_ok(cache->pso[PSO_WV_ENERGY], 256u) ||
         !pso_ok(cache->pso[PSO_STATS_PART], 256u)) {
@@ -3296,7 +3339,8 @@ static bm_status dop_encode_core(bm_gpu_ultrasound *ctx, id<MTLCommandBuffer> cb
                                  const bm_ultrasound_doppler_params *p,
                                  uint32_t pix, int need_met)
 {
-    BmUsPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmUsPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_ok(cache->pso[PSO_DOPPLER], 128u) ||
         !pso_ok(cache->pso[PSO_STATS_PART], 256u)) {
         return BM_ERR_METAL;
@@ -3447,7 +3491,8 @@ static bm_status pat_encode_core(bm_gpu_ultrasound *ctx, id<MTLCommandBuffer> cb
                                  const bm_ultrasound_pat_params *p, uint32_t rows,
                                  int need_met)
 {
-    BmUsPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmUsPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_ok(cache->pso[PSO_PAT_BP], 128u) ||
         !pso_ok(cache->pso[PSO_PAT_FWD], 256u) ||
         !pso_ok(cache->pso[PSO_STATS_PART], 256u)) {

@@ -3855,6 +3855,32 @@ struct bm_gpu_porous {
     pthread_mutex_t sync_lock;
 };
 
+static pthread_mutex_t g_porous_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static porous_gpu_cache *lazy_cache_build(bm_gpu_porous *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    porous_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_porous_build_lock);
+    if (c->cache == NULL) {
+        porous_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    porous_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_porous_build_lock);
+    return out;
+}
+
+static porous_gpu_cache *lazy_cache_get(const bm_gpu_porous *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_porous *)ctx_in, NULL, 0u);
+}
+
 static const double k_porous_init_frac[POROUS_OP_COUNT] = {
     0.85, // DARCY
     0.90, // IMPES
@@ -4117,8 +4143,6 @@ bm_status bm_gpu_porous_create(void *device, void *queue, bm_porous_mode mode,
             set_msg(message, message_size, "Metal refused a command queue");
             return BM_ERR_METAL;
         }
-        porous_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmPorousScratch *sc = [[BmPorousScratch alloc] init];
         BmPorousScratchPool *pool = [[BmPorousScratchPool alloc] init];
@@ -4140,11 +4164,19 @@ bm_status bm_gpu_porous_create(void *device, void *queue, bm_porous_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_sc = sc;
         ctx->enc_pool = pool;
         pthread_mutex_init(&ctx->cal_lock, NULL);
         pthread_mutex_init(&ctx->sync_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_POROUS_CPU && mode != BM_POROUS_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_porous_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -4838,6 +4870,7 @@ bm_status bm_gpu_porous_darcy3d_f32_encode(
     size_t ux_out_off, void *uy_out_buf, size_t uy_out_off, void *uz_out_buf,
     size_t uz_out_off, void *summary_buf, size_t summary_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_v == NULL) return BM_ERR_ARG;
     bm_status st = bm_porous_darcy3d_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4874,7 +4907,7 @@ bm_status bm_gpu_porous_darcy3d_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        darcy_encode_core(enc, ctx->cache, &sb, &pl, desc, 0u, desc->batch,
+        darcy_encode_core(enc, lazy_cache_get(ctx), &sb, &pl, desc, 0u, desc->batch,
                           perm_b, perm_off, rhs_b, rhs_off, wi_b, well_idx_off,
                           wb_b, well_bhp_off, p_b, p_out_off, ux_b, ux_out_off,
                           uy_b, uy_out_off, uz_b, uz_out_off, sum_b,
@@ -5019,7 +5052,7 @@ bm_status bm_gpu_porous_darcy3d_f32(
         const int chunk_sync = (gpu_b == 1u && desc->batch == 1u &&
                                 desc->max_iters > 16u);
         if (chunk_sync) d1.max_iters = 16u;
-        darcy_encode_core(enc, ctx->cache, &sb, &pl, &d1, 0u, gpu_b, perm_b,
+        darcy_encode_core(enc, lazy_cache_get(ctx), &sb, &pl, &d1, 0u, gpu_b, perm_b,
                           0u, rhs_b, 0u, wi_b, 0u, wb_b, 0u, p_b, 0u, ux_b, 0u,
                           uy_b, 0u, uz_b, 0u, nil, 0u);
         [enc endEncoding];
@@ -5077,7 +5110,7 @@ bm_status bm_gpu_porous_darcy3d_f32(
                 if (enc2 == nil) {
                     st = BM_ERR_METAL;
                 } else {
-                    enc_mg_pcg_gpu(enc2, ctx->cache, &pl, &sb.mg, p_b, 0u, 1,
+                    enc_mg_pcg_gpu(enc2, lazy_cache_get(ctx), &pl, &sb.mg, p_b, 0u, 1,
                                    desc->max_iters - 16u, desc->tol);
                     const uint32_t mask = (ux_b ? 1u : 0u) | (uy_b ? 2u : 0u) |
                                           (uz_b ? 4u : 0u);
@@ -5097,7 +5130,7 @@ bm_status bm_gpu_porous_darcy3d_f32(
                         dp.mask = mask; dp.mu = desc->mu;
                         dp.dx = desc->dx; dp.dy = desc->dy; dp.dz = desc->dz;
                         dp.p_left = desc->p_left; dp.p_right = desc->p_right;
-                        [enc2 setComputePipelineState:ctx->cache->pso[K_DARCY_FLUXES]];
+                        [enc2 setComputePipelineState:lazy_cache_get(ctx)->pso[K_DARCY_FLUXES]];
                         [enc2 setBuffer:perm_b offset:0u atIndex:0];
                         [enc2 setBuffer:p_b offset:0u atIndex:1];
                         [enc2 setBuffer:(ux_b ? ux_b : sb.dummy) offset:0u atIndex:2];
@@ -5398,6 +5431,7 @@ bm_status bm_gpu_porous_impes_f32_encode(
     void *p_out_buf, size_t p_out_off, void *sw_out_buf, size_t sw_out_off,
     void *summary_buf, size_t summary_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_v == NULL) return BM_ERR_ARG;
     bm_status st = bm_porous_impes_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5429,7 +5463,7 @@ bm_status bm_gpu_porous_impes_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        impes_encode_core(enc, ctx->cache, &sb, &pl, desc, perm_b, perm_off,
+        impes_encode_core(enc, lazy_cache_get(ctx), &sb, &pl, desc, perm_b, perm_off,
                           phi_b, phi_off, swi_b, sw_in_off, q_b, q_rate_off,
                           p_b, p_out_off, swo_b, sw_out_off, sum_b,
                           summary_off);
@@ -5501,7 +5535,7 @@ bm_status bm_gpu_porous_impes_f32(bm_gpu_porous *ctx,
             pthread_mutex_unlock(&ctx->sync_lock);
             return BM_ERR_METAL;
         }
-        impes_encode_core(enc, ctx->cache, &sb, &pl, desc, perm_b, 0u, phi_b,
+        impes_encode_core(enc, lazy_cache_get(ctx), &sb, &pl, desc, perm_b, 0u, phi_b,
                           0u, swi_b, 0u, q_b, 0u, p_b, 0u, swo_b, 0u, nil, 0u);
         [enc endEncoding];
         double gpu_ns = 0.0;
@@ -6146,6 +6180,7 @@ bm_status bm_gpu_porous_biot_f32_encode(
     void *eff_stress_out_buf, size_t eff_stress_out_off, void *summary_buf,
     size_t summary_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_v == NULL) return BM_ERR_ARG;
     bm_status st = bm_porous_biot_desc_check(desc);
     if (st != BM_OK) return st;
@@ -6184,7 +6219,7 @@ bm_status bm_gpu_porous_biot_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        biot_encode_core(enc, ctx->cache, &sb, &ppl, &epl, desc, pi_b, p_in_off,
+        biot_encode_core(enc, lazy_cache_get(ctx), &sb, &ppl, &epl, desc, pi_b, p_in_off,
                          ui_b, u_in_off, bf_b, body_f_off, fg_b, fluid_g_off,
                          uo_b, u_out_off, po_b, p_out_off, ts_b,
                          tot_stress_out_off, es_b, eff_stress_out_off, sum_b,
@@ -6264,7 +6299,7 @@ bm_status bm_gpu_porous_biot_f32(
             pthread_mutex_unlock(&ctx->sync_lock);
             return BM_ERR_METAL;
         }
-        biot_encode_core(enc, ctx->cache, &sb, &ppl, &epl, desc, pi_b, 0u, ui_b,
+        biot_encode_core(enc, lazy_cache_get(ctx), &sb, &ppl, &epl, desc, pi_b, 0u, ui_b,
                          0u, bf_b, 0u, fg_b, 0u, uo_b, 0u, po_b, 0u, ts_b, 0u,
                          es_b, 0u, nil, 0u);
         [enc endEncoding];
@@ -6480,6 +6515,7 @@ bm_status bm_gpu_porous_dual_poro_f32_encode(
     size_t pf_out_off, void *pm_out_buf, size_t pm_out_off, void *summary_buf,
     size_t summary_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_v == NULL) return BM_ERR_ARG;
     bm_status st = bm_porous_dual_poro_desc_check(desc);
     if (st != BM_OK) return st;
@@ -6512,7 +6548,7 @@ bm_status bm_gpu_porous_dual_poro_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        dp_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->batch, pfi_b,
+        dp_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->batch, pfi_b,
                        pf_in_off, pmi_b, pm_in_off, kf_b, kf_off, sf_b, sf_off,
                        sm_b, sm_off, q_b, q_src_off, pfo_b, pf_out_off, pmo_b,
                        pm_out_off, sum_b, summary_off);
@@ -6631,7 +6667,7 @@ bm_status bm_gpu_porous_dual_poro_f32(
             pthread_mutex_unlock(&ctx->sync_lock);
             return BM_ERR_METAL;
         }
-        dp_encode_core(enc, ctx->cache, &sb, desc, 0u, gpu_b, pfi_b, 0u, pmi_b,
+        dp_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, gpu_b, pfi_b, 0u, pmi_b,
                        0u, kf_b, 0u, sf_b, 0u, sm_b, 0u, q_b, 0u, pfo_b, 0u,
                        pmo_b, 0u, nil, 0u);
         [enc endEncoding];
@@ -6930,6 +6966,7 @@ bm_status bm_gpu_porous_transport_f32_encode(
     void *src_in_buf, size_t src_in_off, void *c_out_buf, size_t c_out_off,
     void *summary_buf, size_t summary_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_v == NULL) return BM_ERR_ARG;
     bm_status st = bm_porous_transport_desc_check(desc);
     if (st != BM_OK) return st;
@@ -6959,7 +6996,7 @@ bm_status bm_gpu_porous_transport_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        trans_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->nz, ci_b,
+        trans_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->nz, ci_b,
                           c_in_off, vx_b, vx_in_off, vy_b, vy_in_off, vz_b,
                           vz_in_off, src_b, src_in_off, co_b, c_out_off, sum_b,
                           summary_off);
@@ -7083,7 +7120,7 @@ bm_status bm_gpu_porous_transport_f32(
             pthread_mutex_unlock(&ctx->sync_lock);
             return BM_ERR_METAL;
         }
-        trans_encode_core(enc, ctx->cache, &sb, desc, 0u, gpu_z, ci_b, 0u, vx_b,
+        trans_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, gpu_z, ci_b, 0u, vx_b,
                           0u, vy_b, 0u, vz_b, 0u, src_b, 0u, co_b, 0u, nil, 0u);
         [enc endEncoding];
 
@@ -7500,6 +7537,7 @@ bm_status bm_gpu_porous_esmda_f32_encode(
     void *r0_out_buf, size_t r0_out_off, void *misfit_out_buf,
     size_t misfit_out_off, void *summary_buf, size_t summary_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_v == NULL) return BM_ERR_ARG;
     bm_status st = bm_porous_esmda_desc_check(desc);
     if (st != BM_OK) return st;
@@ -7537,7 +7575,7 @@ bm_status bm_gpu_porous_esmda_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        esmda_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->batch, mi_b,
+        esmda_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->batch, mi_b,
                           m_in_off, dobs_b, d_obs_off, ostd_b, obs_std_off,
                           al_b, alpha_off, wc_b, well_cell_off, wg_b,
                           well_geom_off, hm_b, obs_mat_off, mo_b, m_out_off,
@@ -7704,7 +7742,7 @@ bm_status bm_gpu_porous_esmda_f32(
             free(cpu_mis_heap);
             return BM_ERR_METAL;
         }
-        esmda_encode_core(enc, ctx->cache, &sb, desc, 0u, gpu_b, mi_b, 0u,
+        esmda_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, gpu_b, mi_b, 0u,
                           dobs_b, 0u, ostd_b, 0u, al_b, 0u, wc_b, 0u, wg_b, 0u,
                           hm_b, 0u, mo_b, 0u, do_b, 0u, r0_b, 0u, mis_b, 0u,
                           nil, 0u);

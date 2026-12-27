@@ -3336,6 +3336,37 @@ struct bm_gpu_combust {
     uint32_t hnext;
 };
 
+static pthread_mutex_t g_combust_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static BmCmbPsoCache *lazy_cache_build(bm_gpu_combust *c, char *msg, size_t msg_sz)
+{
+    if (c == nil) return nil;
+    void *raw = __atomic_load_n((void **)(void *)&c->cache, __ATOMIC_ACQUIRE);
+    BmCmbPsoCache *have = (__bridge BmCmbPsoCache *)raw;
+    if (have != nil) return have;
+    pthread_mutex_lock(&g_combust_build_lock);
+    if (c->cache == nil) {
+        BmCmbPsoCache *built = cmb_get_cache(c->dev, msg, msg_sz);
+        if (built != nil) {
+            __atomic_store_n((void **)(void *)&c->cache, (__bridge void *)built,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    BmCmbPsoCache *out = (__bridge BmCmbPsoCache *)__atomic_load_n((void **)(void *)&c->cache,
+                                                   __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_combust_build_lock);
+    return out;
+}
+
+static BmCmbPsoCache *lazy_cache_get(const bm_gpu_combust *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_combust *)ctx_in, nil, 0u);
+}
+
 static inline uint64_t cmb_hetero_key(uint32_t pillar, uint32_t a, uint32_t b,
                                       uint32_t c)
 {
@@ -3573,8 +3604,6 @@ bm_status bm_gpu_combust_create(void *device, void *queue, bm_combust_mode mode,
             set_msg(message, message_size, "Metal queue device mismatch");
             return BM_ERR_ARG;
         }
-        BmCmbPsoCache *cache = cmb_get_cache(dev, message, message_size);
-        if (cache == nil) return BM_ERR_METAL;
 
         bm_gpu_combust *ctx = (bm_gpu_combust *)calloc(1u, sizeof *ctx);
         if (ctx == NULL) {
@@ -3583,12 +3612,20 @@ bm_status bm_gpu_combust_create(void *device, void *queue, bm_combust_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->mode = mode;
         pthread_mutex_init(&ctx->pool_lock, NULL);
         pthread_mutex_init(&ctx->cal_lock, NULL);
         ctx->pool = [NSMutableArray new];
         ctx->split_override = 0.0f;
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_COMBUST_CPU && mode != BM_COMBUST_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == nil) {
+        bm_gpu_combust_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         set_msg(message, message_size, "ok");
         return BM_OK;
@@ -3608,7 +3645,9 @@ void bm_gpu_combust_free(bm_gpu_combust *ctx)
         pthread_mutex_unlock(&ctx->pool_lock);
         pthread_mutex_destroy(&ctx->pool_lock);
         pthread_mutex_destroy(&ctx->cal_lock);
-        ctx->cache = nil;
+        // The cache is owned by the device-keyed table, not by this
+        // context, so clearing the field must not release it.
+        __atomic_store_n((void **)(void *)&ctx->cache, NULL, __ATOMIC_RELEASE);
         ctx->queue = nil;
         ctx->dev = nil;
         free(ctx);
@@ -3740,7 +3779,8 @@ static bm_status kinetics_encode_core(
     const bm_combust_kinetics_params *params, uint32_t c0, uint32_t c1,
     int need_met)
 {
-    BmCmbPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmCmbPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_KIN_VALIDATE_TAB], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_KIN_EVAL16], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_KIN_EVAL_GEN], 128u) ||
@@ -4099,7 +4139,8 @@ static bm_status ignite_encode_core(
     const bm_combust_ignite_params *params, uint32_t c0, uint32_t c1,
     int need_met)
 {
-    BmCmbPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmCmbPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_KIN_VALIDATE_TAB], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_IGN_SG16], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_IGN_SG32], 128u) ||
@@ -4434,7 +4475,8 @@ static bm_status equil_encode_core(
     const bm_combust_equil_params *params, uint32_t s0, uint32_t s1,
     int need_met)
 {
-    BmCmbPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmCmbPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_EQ_VALIDATE_TAB], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_EQ_EVAL16], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_EQ_EVAL32], 128u) ||
@@ -4755,7 +4797,8 @@ static bm_status flame1d_encode_core(
     bm_combust_buf summary, const bm_combust_flame1d_params *params,
     uint32_t f0, uint32_t f1, int need_met)
 {
-    BmCmbPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmCmbPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_FLAME_PCR], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_FLAME_GEN], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_REDUCE_BATCH_MET], 32u)) {
@@ -5100,7 +5143,8 @@ static bm_status detonation_encode_core(
     const bm_combust_detonation_params *params, uint32_t t0, uint32_t t1,
     int need_met)
 {
-    BmCmbPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmCmbPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_DET_TGSRAM], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_DET_GEN_INIT], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_DET_GEN_BURN], 256u) ||
@@ -5488,7 +5532,8 @@ static bm_status spray_encode_core(
     const bm_combust_spray_params *params, uint32_t d0, uint32_t d1,
     int need_met)
 {
-    BmCmbPsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmCmbPsoCache *cache = lazy_cache_get(ctx);
     if (!pso_fits_sg32(cache->pso[PSO_SPRAY_EVAL], 128u) ||
         !pso_fits_sg32(cache->pso[PSO_REDUCE_BATCH_MET], 32u)) {
         return BM_ERR_METAL;

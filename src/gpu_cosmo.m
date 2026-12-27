@@ -3418,6 +3418,32 @@ struct bm_gpu_cosmo {
     uint32_t cal_rr[HOP_COUNT];
 };
 
+static pthread_mutex_t g_cosmo_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static cs_gpu_cache *lazy_cache_build(bm_gpu_cosmo *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    cs_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_cosmo_build_lock);
+    if (c->cache == NULL) {
+        cs_gpu_cache *built = get_cs_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    cs_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_cosmo_build_lock);
+    return out;
+}
+
+static cs_gpu_cache *lazy_cache_get(const bm_gpu_cosmo *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_cosmo *)ctx_in, NULL, 0u);
+}
+
 static uint64_t cs_shape_key(uint32_t op, uint64_t a, uint64_t b, uint64_t c,
                              uint64_t d)
 {
@@ -3712,8 +3738,6 @@ bm_status bm_gpu_cosmo_create(void *device, void *queue, bm_cosmo_mode mode,
         set_msg(message, message_size, "invalid or unavailable Metal command queue");
         return BM_ERR_ARG;
     }
-    cs_gpu_cache *cache = get_cs_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmCosmoScratchPool *pool = [[BmCosmoScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "out of memory allocating scratch pool");
@@ -3726,11 +3750,19 @@ bm_status bm_gpu_cosmo_create(void *device, void *queue, bm_cosmo_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_COSMO_CPU && mode != BM_COSMO_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_cosmo_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -4127,6 +4159,7 @@ static bm_status encode_flrw_range(
     const bm_cosmo_flrw_params *params, uint32_t m0, uint32_t m1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const size_t b_hdr = 48u + (2u * (size_t)params->n_z + 1u) * sizeof(uint32_t);
     if (![sc ensurePrivSlot:PV_A device:ctx->dev
                       bytes:(size_t)params->n_z * sizeof(float)] ||
@@ -4140,7 +4173,7 @@ static bm_status encode_flrw_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    cs_gpu_cache *cache = ctx->cache;
+    cs_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bm = (__bridge id<MTLBuffer>)models_in.buf;
     id<MTLBuffer> bz = (__bridge id<MTLBuffer>)z_grid_in.buf;
     id<MTLBuffer> bd = (__bridge id<MTLBuffer>)dist_out.buf;
@@ -4220,10 +4253,11 @@ static bm_status encode_transit_range(
     const bm_cosmo_transit_params *params, uint32_t m0, uint32_t m1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    cs_gpu_cache *cache = ctx->cache;
+    cs_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bm = (__bridge id<MTLBuffer>)models_in.buf;
     id<MTLBuffer> bt = (__bridge id<MTLBuffer>)times_in.buf;
     id<MTLBuffer> bof = chi2_out.buf != NULL
@@ -4300,6 +4334,7 @@ static bm_status encode_pm3d_internal(
     bm_cosmo_buf vel_out, bm_cosmo_buf rho_out, bm_cosmo_buf phi_out,
     bm_cosmo_buf summary, const bm_cosmo_pm3d_params *params, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t n = params->grid_n;
     const uint32_t nh = (n >> 1u) + 1u;
     const uint32_t np = params->n_particles;
@@ -4349,7 +4384,7 @@ static bm_status encode_pm3d_internal(
         return BM_ERR_METAL;
     }
 
-    cs_gpu_cache *cache = ctx->cache;
+    cs_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bpi = (__bridge id<MTLBuffer>)pos_mass_in.buf;
     id<MTLBuffer> bvi = (__bridge id<MTLBuffer>)vel_in.buf;
     id<MTLBuffer> bpo = (__bridge id<MTLBuffer>)pos_mass_out.buf;
@@ -4552,6 +4587,7 @@ static bm_status encode_lensing_range(
     const bm_cosmo_lensing_params *params, uint32_t p0, uint32_t p1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (![sc ensurePrivSlot:PV_A device:ctx->dev
                       bytes:(size_t)params->n_lenses * sizeof(CsLensPreHost)]) {
         return BM_ERR_MEMORY;
@@ -4559,7 +4595,7 @@ static bm_status encode_lensing_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    cs_gpu_cache *cache = ctx->cache;
+    cs_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bt = (__bridge id<MTLBuffer>)theta_in.buf;
     id<MTLBuffer> bl = (__bridge id<MTLBuffer>)lenses_in.buf;
     id<MTLBuffer> ba = (__bridge id<MTLBuffer>)alpha_out.buf;
@@ -4625,6 +4661,7 @@ static bm_status encode_pk_cl_range(
     const bm_cosmo_pk_cl_params *params, uint32_t m0, uint32_t m1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t nk = params->n_k, nzl = params->n_z_limber, nr = params->n_r;
     const uint32_t nb = params->n_bins;
     const uint32_t npairs = (nb * (nb + 1u)) / 2u;
@@ -4644,7 +4681,7 @@ static bm_status encode_pk_cl_range(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    cs_gpu_cache *cache = ctx->cache;
+    cs_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bm = (__bridge id<MTLBuffer>)models_in.buf;
     id<MTLBuffer> bk = (__bridge id<MTLBuffer>)k_grid_in.buf;
     id<MTLBuffer> bel = cl_out.buf != NULL ? (__bridge id<MTLBuffer>)ell_grid_in.buf : cache->dummy_buf;
@@ -4753,10 +4790,11 @@ static bm_status encode_stellar_range(
     const bm_cosmo_stellar_params *params, uint32_t m0, uint32_t m1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    cs_gpu_cache *cache = ctx->cache;
+    cs_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bm = (__bridge id<MTLBuffer>)models_in.buf;
     id<MTLBuffer> bmu = intensity_out.buf != NULL
                             ? (__bridge id<MTLBuffer>)mu_grid_in.buf

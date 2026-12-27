@@ -3470,6 +3470,32 @@ struct bm_gpu_fracture {
     uint32_t khat_evict;
 };
 
+static pthread_mutex_t g_fracture_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static fr_gpu_cache *lazy_cache_build(bm_gpu_fracture *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    fr_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_fracture_build_lock);
+    if (c->cache == NULL) {
+        fr_gpu_cache *built = get_fr_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    fr_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_fracture_build_lock);
+    return out;
+}
+
+static fr_gpu_cache *lazy_cache_get(const bm_gpu_fracture *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_fracture *)ctx_in, NULL, 0u);
+}
+
 static inline uint32_t f32_bits(float x)
 {
     uint32_t u = 0u;
@@ -3782,8 +3808,6 @@ bm_status bm_gpu_fracture_create(void *device, void *queue,
         set_msg(message, message_size, "command queue device mismatch");
         return BM_ERR_ARG;
     }
-    fr_gpu_cache *cache = get_fr_gpu_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmFrScratchPool *pool = [[BmFrScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "failed to allocate scratch pool");
@@ -3797,11 +3821,19 @@ bm_status bm_gpu_fracture_create(void *device, void *queue,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_FRACTURE_CPU && mode != BM_FRACTURE_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_fracture_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -3892,6 +3924,7 @@ static bm_status pf_encode_core(
     bm_fracture_buf summary, const bm_fracture_phasefield_params *params,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = params->nx, ny = params->ny;
     uint32_t ex_n = nx - 1u, ey_n = ny - 1u;
     size_t nn = (size_t)nx * ny;
@@ -3918,7 +3951,7 @@ static bm_status pf_encode_core(
     need.sh[SH_STAT] = sizeof(FrStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_PF_VAL, 256u) ||
         !pso_fits(c, K_PF_ELEM_MAT, 256u) ||
         !pso_fits(c, K_PF_DISP_INIT, 256u) ||
@@ -4483,6 +4516,7 @@ static bm_status pd_encode_full(
     bm_fracture_buf summary, const bm_fracture_peridyn_params *params,
     uint32_t b0, uint32_t b1, int do_val, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t n = params->n_particles, span = b1 - b0;
     fr_need need;
     memset(&need, 0, sizeof need);
@@ -4491,7 +4525,7 @@ static bm_status pd_encode_full(
     need.sh[SH_STAT] = sizeof(FrStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_PD_VAL, 256u) ||
         !pso_fits(c, K_PD_BOND_EVAL, 256u) ||
         !pso_fits(c, K_PD_OSB_PASS1, 256u) ||
@@ -4932,7 +4966,7 @@ bm_status bm_gpu_fracture_peridyn_f32(
         [ctx->pool recycle:sc];
         return BM_ERR_MEMORY;
     }
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     id<MTLBuffer> stat_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> mt_buf = sc->_sh[SH_MTHETA];
@@ -5135,6 +5169,7 @@ static bm_status ji_encode_range(
     const bm_fracture_jintegral_params *params, uint32_t b0, uint32_t b1,
     int want_diag, int is_sync)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0;
     int use_sh = ((params->flags & BM_FRACTURE_JI_FLAG_SHARED_PTS) != 0u &&
                   params->n_rings <= 3u);
@@ -5145,7 +5180,7 @@ static bm_status ji_encode_range(
     need.sh[SH_STAT] = sizeof(FrStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_JI_VAL_RINGS, 32u) ||
         !pso_fits_sg32(c, K_JI_EVAL, 128u) ||
         !pso_fits(c, K_JI_AUX, 128u) ||
@@ -5492,6 +5527,7 @@ static bm_status fat_encode_range(
     bm_fracture_buf summary, const bm_fracture_fatigue_params *params,
     uint32_t b0, uint32_t b1, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0;
     fr_need need;
     memset(&need, 0, sizeof need);
@@ -5499,7 +5535,7 @@ static bm_status fat_encode_range(
     need.sh[SH_STAT] = sizeof(FrStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_FAT_VAL, 256u) ||
         !pso_fits(c, K_FAT_EVAL, 256u) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_UNSUPPORTED;
@@ -5809,6 +5845,7 @@ static bm_status czm_encode_range(
     bm_fracture_buf summary, const bm_fracture_czm_params *params,
     uint32_t b0, uint32_t b1, int want_diag, int is_sync)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0;
     fr_need need;
     memset(&need, 0, sizeof need);
@@ -5816,7 +5853,7 @@ static bm_status czm_encode_range(
     need.sh[SH_STAT] = sizeof(FrStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_CZM_VAL, 256u) ||
         !pso_fits(c, K_CZM_EVAL, 256u) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_UNSUPPORTED;
@@ -6195,6 +6232,7 @@ static bm_status cnt_encode_core(
     bm_fracture_buf summary, const bm_fracture_contact_params *params,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = params->nx, ny = params->ny;
     uint32_t mx = 2u * nx, my = 2u * ny, hx = nx + 1u;
     size_t nn = (size_t)nx * ny;
@@ -6227,7 +6265,7 @@ static bm_status cnt_encode_core(
     need.sh[SH_STAT] = sizeof(FrStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const fr_gpu_cache *c = ctx->cache;
+    const fr_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_CNT_VAL, 256u) ||
         !pso_fits_sg32(c, K_CNT_INIT_FIN, 32u) ||
         !pso_fits(c, K_CNT_INIT_P, 256u) ||

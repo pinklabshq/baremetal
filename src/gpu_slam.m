@@ -3442,6 +3442,32 @@ struct bm_gpu_slam {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_slam_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static slam_gpu_cache *lazy_cache_build(bm_gpu_slam *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    slam_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_slam_build_lock);
+    if (c->cache == NULL) {
+        slam_gpu_cache *built = get_slam_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    slam_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_slam_build_lock);
+    return out;
+}
+
+static slam_gpu_cache *lazy_cache_get(const bm_gpu_slam *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_slam *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_slam *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + SLAM_GPU_SPIN_TIMEOUT_NS;
@@ -3688,10 +3714,6 @@ bm_status bm_gpu_slam_create(void *device, void *queue, bm_slam_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        slam_gpu_cache *cache = get_slam_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmSlamScratch *sync_sc = [[BmSlamScratch alloc] init];
         BmSlamScratchPool *pool = [[BmSlamScratchPool alloc] init];
@@ -3710,11 +3732,19 @@ bm_status bm_gpu_slam_create(void *device, void *queue, bm_slam_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SLAM_CPU && mode != BM_SLAM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_slam_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4733,6 +4763,7 @@ bm_status bm_gpu_slam_imu_preint_f32_encode(
     size_t jac_off, void *summary_buf, size_t summary_off,
     const bm_slam_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_slam_imu_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4793,7 +4824,7 @@ bm_status bm_gpu_slam_imu_preint_f32_encode(
             {bab, bias_a_off, bab != nil ? b3_bytes : 0u},
         };
         if (check_mtl_overlaps(outs, 6u, ins, 5u)) return BM_ERR_ARG;
-        st = check_imu_psos(ctx->cache);
+        st = check_imu_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmSlamScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4808,7 +4839,7 @@ bm_status bm_gpu_slam_imu_preint_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_imu_core(enc, ctx->cache, sc, desc, 0u, desc->batch, gb,
+        encode_imu_core(enc, lazy_cache_get(ctx), sc, desc, 0u, desc->batch, gb,
                         gyro_off, ab, accel_off, db, dt_off, bgb, bias_g_off,
                         bab, bias_a_off, drb, delta_r_off, dvb, delta_v_off,
                         dpb, delta_p_off, cb_out, cov_off, jb_out, jac_off,
@@ -4831,6 +4862,7 @@ bm_status bm_gpu_slam_reproj_jac_f32_encode(
     void *weight_buf, size_t weight_off, void *summary_buf, size_t summary_off,
     const bm_slam_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_slam_reproj_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4884,7 +4916,7 @@ bm_status bm_gpu_slam_reproj_jac_f32_encode(
             {uvb, obs_uv_off, uv_bytes},
         };
         if (check_mtl_overlaps(outs, 5u, ins, 5u)) return BM_ERR_ARG;
-        st = check_reproj_psos(ctx->cache);
+        st = check_reproj_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         const uint32_t ng = red_groups_for(desc->n_obs);
@@ -4901,7 +4933,7 @@ bm_status bm_gpu_slam_reproj_jac_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_reproj_core(enc, ctx->cache, sc, desc, 0u, desc->n_obs, pb,
+        encode_reproj_core(enc, lazy_cache_get(ctx), sc, desc, 0u, desc->n_obs, pb,
                            poses_off, xb, points_off, ocb, obs_cam_off, opb,
                            obs_pt_off, uvb, obs_uv_off, rb, res_off, jcb,
                            j_cam_off, jpb, j_pt_off, wb, weight_off, sb,
@@ -4923,6 +4955,7 @@ bm_status bm_gpu_slam_ba_lm_f32_encode(
     size_t poses_out_off, void *points_out_buf, size_t points_out_off,
     void *summary_buf, size_t summary_off, const bm_slam_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_slam_ba_desc_check(desc);
     if (st != BM_OK) return st;
@@ -4968,7 +5001,7 @@ bm_status bm_gpu_slam_ba_lm_f32_encode(
             {uvb, obs_uv_off, uv_bytes},
         };
         if (check_mtl_overlaps(outs, 3u, ins, 5u)) return BM_ERR_ARG;
-        st = check_ba_psos(ctx->cache);
+        st = check_ba_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmSlamScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -4983,7 +5016,7 @@ bm_status bm_gpu_slam_ba_lm_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_ba_core(enc, ctx->cache, sc, desc,
+        encode_ba_core(enc, lazy_cache_get(ctx), sc, desc,
                        params != NULL ? params->flags : 0u, pin, poses_in_off,
                        xin, points_in_off, ocb, obs_cam_off, opb, obs_pt_off,
                        uvb, obs_uv_off, pout, poses_out_off, xout,
@@ -5005,6 +5038,7 @@ bm_status bm_gpu_slam_pgo_lm_f32_encode(
     size_t edge_info_off, void *poses_out_buf, size_t poses_out_off,
     void *summary_buf, size_t summary_off, const bm_slam_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_slam_pgo_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5047,7 +5081,7 @@ bm_status bm_gpu_slam_pgo_lm_f32_encode(
             {infb, edge_info_off, infb != nil ? inf_bytes : 0u},
         };
         if (check_mtl_overlaps(outs, 2u, ins, 5u)) return BM_ERR_ARG;
-        st = check_pgo_psos(ctx->cache);
+        st = check_pgo_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         BmSlamScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
@@ -5061,7 +5095,7 @@ bm_status bm_gpu_slam_pgo_lm_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_pgo_core(enc, ctx->cache, sc, desc,
+        encode_pgo_core(enc, lazy_cache_get(ctx), sc, desc,
                         params != NULL ? params->flags : 0u, pin, poses_in_off,
                         eib, edge_i_off, ejb, edge_j_off, emb, edge_meas_off,
                         infb, edge_info_off, pout, poses_out_off, sb,
@@ -5181,7 +5215,7 @@ bm_status bm_gpu_slam_imu_preint_f32(
                 jb_out != nil ? (float *)jb_out.contents : NULL, params, info);
         }
 
-        st = check_imu_psos(ctx->cache);
+        st = check_imu_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -5229,7 +5263,7 @@ bm_status bm_gpu_slam_imu_preint_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_imu_core(enc, ctx->cache, sc, desc, 0u, g_b, gb, 0u, ab,
+                encode_imu_core(enc, lazy_cache_get(ctx), sc, desc, 0u, g_b, gb, 0u, ab,
                                 0u, db, 0u, bgb, 0u, bab, 0u, drb, 0u, dvb, 0u,
                                 dpb, 0u, cb_out, 0u, jb_out, 0u, nil, 0u, 0);
                 [enc endEncoding];
@@ -5304,7 +5338,7 @@ bm_status bm_gpu_slam_imu_preint_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_imu_core(enc, ctx->cache, sc, desc, 0u, desc->batch, gb, 0u, ab,
+        encode_imu_core(enc, lazy_cache_get(ctx), sc, desc, 0u, desc->batch, gb, 0u, ab,
                         0u, db, 0u, bgb, 0u, bab, 0u, drb, 0u, dvb, 0u, dpb, 0u,
                         cb_out, 0u, jb_out, 0u, nil, 0u, 0);
         [enc endEncoding];
@@ -5406,7 +5440,7 @@ bm_status bm_gpu_slam_reproj_jac_f32(
                 wb != nil ? (float *)wb.contents : NULL, params, info);
         }
 
-        st = check_reproj_psos(ctx->cache);
+        st = check_reproj_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         const uint32_t ng = red_groups_for(desc->n_obs);
@@ -5453,7 +5487,7 @@ bm_status bm_gpu_slam_reproj_jac_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_reproj_core(enc, ctx->cache, sc, desc, 0u, g_o, pb, 0u,
+                encode_reproj_core(enc, lazy_cache_get(ctx), sc, desc, 0u, g_o, pb, 0u,
                                    xb, 0u, ocb, 0u, opb, 0u, uvb, 0u, rb, 0u,
                                    jcb, 0u, jpb, 0u, wb, 0u,
                                    sc->_sh[SLAM_SC_SH_STATE], 16u, want_sum);
@@ -5538,7 +5572,7 @@ bm_status bm_gpu_slam_reproj_jac_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_reproj_core(enc, ctx->cache, sc, desc, 0u, desc->n_obs, pb, 0u,
+        encode_reproj_core(enc, lazy_cache_get(ctx), sc, desc, 0u, desc->n_obs, pb, 0u,
                            xb, 0u, ocb, 0u, opb, 0u, uvb, 0u, rb, 0u, jcb, 0u,
                            jpb, 0u, wb, 0u, sc->_sh[SLAM_SC_SH_STATE], 16u,
                            want_sum);
@@ -5725,7 +5759,7 @@ static bm_status ba_lm_hetero_locked(
     id<MTLBuffer> het3_b = sc->_sh[SLAM_SC_SH_HET3];
     const size_t err_off = offsetof(gpu_ba_state, err_flags);
     const size_t terr_off = offsetof(gpu_ba_state, trial_err);
-    slam_gpu_cache *c = ctx->cache;
+    slam_gpu_cache *c = lazy_cache_get(ctx);
 
     double gpu_ns_acc = 0.0;
     uint32_t c_obs = 0u;
@@ -6383,7 +6417,7 @@ bm_status bm_gpu_slam_ba_lm_f32(
                 (float *)xout.contents, params, info);
         }
 
-        st = check_ba_psos(ctx->cache);
+        st = check_ba_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6440,7 +6474,7 @@ bm_status bm_gpu_slam_ba_lm_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_ba_core(enc, ctx->cache, sc, desc,
+        encode_ba_core(enc, lazy_cache_get(ctx), sc, desc,
                        params != NULL ? params->flags : 0u, pin, 0u, xin, 0u,
                        ocb, 0u, opb, 0u, uvb, 0u, pout, 0u, xout, 0u, nil, 0u,
                        0);
@@ -6532,7 +6566,7 @@ bm_status bm_gpu_slam_pgo_lm_f32(
                 (float *)pout.contents, params, info);
         }
 
-        st = check_pgo_psos(ctx->cache);
+        st = check_pgo_psos(lazy_cache_get(ctx));
         if (st != BM_OK) return st;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6548,7 +6582,7 @@ bm_status bm_gpu_slam_pgo_lm_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        encode_pgo_core(enc, ctx->cache, sc, desc,
+        encode_pgo_core(enc, lazy_cache_get(ctx), sc, desc,
                         params != NULL ? params->flags : 0u, pin, 0u, eib, 0u,
                         ejb, 0u, emb, 0u, infb, 0u, pout, 0u, nil, 0u, 0);
         [enc endEncoding];
