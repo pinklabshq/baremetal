@@ -2622,6 +2622,273 @@ static void *hw_tsan_thread(void *arg)
     return NULL;
 }
 
+// AUTO sends the shapes the CPU engine wins to the CPU. Each case below is a
+// measured CPU-winning shape (1.5x to 15x on the CPU engine, because the GPU
+// arm spends its launch floor on too few parallel lanes); gpu_ns_out stays 0.0
+// exactly when no GPU work ran, and the result has to match the explicit CPU
+// engine bit for bit. The last case is the other side of the cut: a large
+// batch must still leave the CPU.
+static void test_hw_auto_cpu_bands(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_seq *eng_auto = NULL, *eng_cpu = NULL;
+    CHECK(bm_gpu_seq_create((__bridge void *)dev, (__bridge void *)q, BM_SEQ_AUTO,
+                            &eng_auto, NULL, 0u) == BM_OK,
+          "auto create");
+    CHECK(bm_gpu_seq_create((__bridge void *)dev, (__bridge void *)q, BM_SEQ_CPU,
+                            &eng_cpu, NULL, 0u) == BM_OK,
+          "cpu create");
+    uint64_t seed = 0x5151c0deull;
+
+    // viterbi B=1 T=512 K=32: 0.085 ms CPU against 0.75 ms GPU.
+    {
+        const uint32_t B = 1u, T = 512u, K = 32u;
+        bm_seq_crf_desc d = {B, T, K};
+        id<MTLBuffer> emit = mk_sh(dev, (size_t)B * T * K * 4u);
+        id<MTLBuffer> trans = mk_sh(dev, (size_t)K * K * 4u);
+        id<MTLBuffer> pa = mk_sh(dev, (size_t)B * T * 4u);
+        id<MTLBuffer> sa = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> pc = mk_sh(dev, (size_t)B * T * 4u);
+        id<MTLBuffer> sc = mk_sh(dev, (size_t)B * 4u);
+        float *e = (float *)emit.contents;
+        float *t = (float *)trans.contents;
+        for (size_t i = 0u; i < (size_t)B * T * K; i++) {
+            e[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        for (size_t i = 0u; i < (size_t)K * K; i++) {
+            t[i] = rand_f32(&seed, -0.5f, 0.5f);
+        }
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_seq_viterbi_f32(eng_auto, &d, (__bridge void *)emit,
+                                    (__bridge void *)trans, NULL, NULL, NULL,
+                                    (__bridge void *)pa, (__bridge void *)sa,
+                                    &gpu_ns) == BM_OK,
+              "auto viterbi run");
+        CHECK(gpu_ns == 0.0,
+              "auto viterbi B=1 T=512 K=32 used the GPU (%.0f ns); the CPU "
+              "engine is 8.8x faster on this shape",
+              gpu_ns);
+        CHECK(bm_gpu_seq_viterbi_f32(eng_cpu, &d, (__bridge void *)emit,
+                                     (__bridge void *)trans, NULL, NULL, NULL,
+                                     (__bridge void *)pc, (__bridge void *)sc,
+                                     NULL) == BM_OK,
+              "cpu viterbi run");
+        CHECK(memcmp(pa.contents, pc.contents, (size_t)B * T * 4u) == 0,
+              "auto viterbi path differs from the cpu path");
+        CHECK(memcmp(sa.contents, sc.contents, (size_t)B * 4u) == 0,
+              "auto viterbi score differs from the cpu score");
+    }
+
+    // crf B=1 T=512 K=32 with marginals: 0.29 ms CPU against 1.27 ms GPU.
+    {
+        const uint32_t B = 1u, T = 512u, K = 32u;
+        bm_seq_crf_desc d = {B, T, K};
+        const size_t ebytes = (size_t)B * T * K * 4u;
+        const size_t abytes = (size_t)K * K * 4u;
+        id<MTLBuffer> emit = mk_sh(dev, ebytes);
+        id<MTLBuffer> trans = mk_sh(dev, abytes);
+        id<MTLBuffer> za = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> na = mk_sh(dev, ebytes);
+        id<MTLBuffer> ma = mk_sh(dev, abytes);
+        id<MTLBuffer> zc = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> nc = mk_sh(dev, ebytes);
+        id<MTLBuffer> mc = mk_sh(dev, abytes);
+        float *e = (float *)emit.contents;
+        float *t = (float *)trans.contents;
+        for (size_t i = 0u; i < (size_t)B * T * K; i++) {
+            e[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        for (size_t i = 0u; i < (size_t)K * K; i++) {
+            t[i] = rand_f32(&seed, -0.5f, 0.5f);
+        }
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_seq_crf_f32(eng_auto, &d, (__bridge void *)emit,
+                                 (__bridge void *)trans, NULL, NULL, NULL,
+                                 (__bridge void *)za, (__bridge void *)na,
+                                 (__bridge void *)ma, &gpu_ns) == BM_OK,
+              "auto crf run");
+        CHECK(gpu_ns == 0.0,
+              "auto crf B=1 T=512 K=32 used the GPU (%.0f ns); the CPU engine "
+              "is 4.4x faster on this shape",
+              gpu_ns);
+        CHECK(bm_gpu_seq_crf_f32(eng_cpu, &d, (__bridge void *)emit,
+                                 (__bridge void *)trans, NULL, NULL, NULL,
+                                 (__bridge void *)zc, (__bridge void *)nc,
+                                 (__bridge void *)mc, NULL) == BM_OK,
+              "cpu crf run");
+        CHECK(memcmp(za.contents, zc.contents, (size_t)B * 4u) == 0,
+              "auto crf log_z differs from the cpu log_z");
+        CHECK(memcmp(na.contents, nc.contents, ebytes) == 0,
+              "auto crf node marginals differ from the cpu marginals");
+        CHECK(memcmp(ma.contents, mc.contents, abytes) == 0,
+              "auto crf transition marginals differ from the cpu marginals");
+    }
+
+    // ctc B=1 T=512 V=32 with the gradient: 0.057 ms CPU against 0.79 ms GPU.
+    {
+        const uint32_t B = 1u, T = 512u, V = 32u, MT = 8u, ML = 4u;
+        bm_seq_ctc_desc d = {B, T, V, MT, 0u, 0u, 1u};
+        const size_t lbytes = (size_t)B * T * V * 4u;
+        id<MTLBuffer> lg = mk_sh(dev, lbytes);
+        id<MTLBuffer> il = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> tg = mk_sh(dev, (size_t)B * MT * 4u);
+        id<MTLBuffer> tl = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> loa = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> dga = mk_sh(dev, lbytes);
+        id<MTLBuffer> loc = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> dgc = mk_sh(dev, lbytes);
+        float *l = (float *)lg.contents;
+        for (size_t i = 0u; i < (size_t)B * T * V; i++) {
+            l[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        uint32_t *ilp = (uint32_t *)il.contents;
+        uint32_t *tlp = (uint32_t *)tl.contents;
+        int32_t *tgp = (int32_t *)tg.contents;
+        for (uint32_t b = 0u; b < B; b++) {
+            ilp[b] = T;
+            tlp[b] = ML;
+            for (uint32_t j = 0u; j < MT; j++) {
+                tgp[(size_t)b * MT + j] = (int32_t)(1u + (j % (V - 1u)));
+            }
+        }
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_seq_ctc_loss_grad_f32(
+                  eng_auto, &d, (__bridge void *)lg, (__bridge void *)il,
+                  (__bridge void *)tg, (__bridge void *)tl,
+                  (__bridge void *)loa, (__bridge void *)dga, &gpu_ns) == BM_OK,
+              "auto ctc run");
+        CHECK(gpu_ns == 0.0,
+              "auto ctc B=1 T=512 V=32 used the GPU (%.0f ns); the CPU engine "
+              "is 13.8x faster on this shape",
+              gpu_ns);
+        CHECK(bm_gpu_seq_ctc_loss_grad_f32(
+                  eng_cpu, &d, (__bridge void *)lg, (__bridge void *)il,
+                  (__bridge void *)tg, (__bridge void *)tl,
+                  (__bridge void *)loc, (__bridge void *)dgc, NULL) == BM_OK,
+              "cpu ctc run");
+        CHECK(memcmp(loa.contents, loc.contents, (size_t)B * 4u) == 0,
+              "auto ctc loss differs from the cpu loss");
+        CHECK(memcmp(dga.contents, dgc.contents, lbytes) == 0,
+              "auto ctc gradient differs from the cpu gradient");
+    }
+
+    // soft-DTW B=1 256x256 D=8 gamma=1: 0.48 ms CPU against 0.75 ms GPU.
+    {
+        const uint32_t B = 1u, N = 256u, M = 256u, D = 8u;
+        bm_seq_soft_dtw_desc d = {B, N, M, D, 1.0f};
+        const size_t xbytes = (size_t)B * N * D * 4u;
+        const size_t ybytes = (size_t)B * M * D * 4u;
+        id<MTLBuffer> xb = mk_sh(dev, xbytes);
+        id<MTLBuffer> yb = mk_sh(dev, ybytes);
+        id<MTLBuffer> da = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> dxa = mk_sh(dev, xbytes);
+        id<MTLBuffer> dya = mk_sh(dev, ybytes);
+        id<MTLBuffer> dc = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> dxc = mk_sh(dev, xbytes);
+        id<MTLBuffer> dyc = mk_sh(dev, ybytes);
+        float *xp = (float *)xb.contents;
+        float *yp = (float *)yb.contents;
+        for (size_t i = 0u; i < (size_t)B * N * D; i++) {
+            xp[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        for (size_t i = 0u; i < (size_t)B * M * D; i++) {
+            yp[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_seq_soft_dtw_f32(eng_auto, &d, (__bridge void *)xb, NULL,
+                                      (__bridge void *)yb, NULL,
+                                      (__bridge void *)da, (__bridge void *)dxa,
+                                      (__bridge void *)dya, &gpu_ns) == BM_OK,
+              "auto sdtw run");
+        CHECK(gpu_ns == 0.0,
+              "auto soft-dtw B=1 256x256 D=8 used the GPU (%.0f ns); the CPU "
+              "engine is 1.6x faster on this shape",
+              gpu_ns);
+        CHECK(bm_gpu_seq_soft_dtw_f32(eng_cpu, &d, (__bridge void *)xb, NULL,
+                                      (__bridge void *)yb, NULL,
+                                      (__bridge void *)dc, (__bridge void *)dxc,
+                                      (__bridge void *)dyc, NULL) == BM_OK,
+              "cpu sdtw run");
+        CHECK(memcmp(da.contents, dc.contents, (size_t)B * 4u) == 0,
+              "auto sdtw distance differs from the cpu distance");
+        CHECK(memcmp(dxa.contents, dxc.contents, xbytes) == 0,
+              "auto sdtw dx differs from the cpu dx");
+    }
+
+    // soft-DTW B=64 32x32 D=8: 0.079 ms CPU against 0.16 ms GPU. The CPU band
+    // is keyed on element work, not on batch, so a wide batch over small cells
+    // stays on the CPU.
+    {
+        const uint32_t B = 64u, N = 32u, M = 32u, D = 8u;
+        bm_seq_soft_dtw_desc d = {B, N, M, D, 1.0f};
+        const size_t xbytes = (size_t)B * N * D * 4u;
+        const size_t ybytes = (size_t)B * M * D * 4u;
+        id<MTLBuffer> xb = mk_sh(dev, xbytes);
+        id<MTLBuffer> yb = mk_sh(dev, ybytes);
+        id<MTLBuffer> da = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> dxa = mk_sh(dev, xbytes);
+        id<MTLBuffer> dya = mk_sh(dev, ybytes);
+        id<MTLBuffer> dc = mk_sh(dev, (size_t)B * 4u);
+        id<MTLBuffer> dxc = mk_sh(dev, xbytes);
+        id<MTLBuffer> dyc = mk_sh(dev, ybytes);
+        float *xp = (float *)xb.contents;
+        float *yp = (float *)yb.contents;
+        for (size_t i = 0u; i < (size_t)B * N * D; i++) {
+            xp[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        for (size_t i = 0u; i < (size_t)B * M * D; i++) {
+            yp[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_seq_soft_dtw_f32(eng_auto, &d, (__bridge void *)xb, NULL,
+                                      (__bridge void *)yb, NULL,
+                                      (__bridge void *)da, (__bridge void *)dxa,
+                                      (__bridge void *)dya, &gpu_ns) == BM_OK,
+              "auto sdtw batch run");
+        CHECK(gpu_ns == 0.0,
+              "auto soft-dtw B=64 32x32 D=8 used the GPU (%.0f ns); the CPU "
+              "engine is 2.0x faster on this shape",
+              gpu_ns);
+        CHECK(bm_gpu_seq_soft_dtw_f32(eng_cpu, &d, (__bridge void *)xb, NULL,
+                                      (__bridge void *)yb, NULL,
+                                      (__bridge void *)dc, (__bridge void *)dxc,
+                                      (__bridge void *)dyc, NULL) == BM_OK,
+              "cpu sdtw batch run");
+        CHECK(memcmp(da.contents, dc.contents, (size_t)B * 4u) == 0,
+              "auto sdtw batch distance differs from the cpu distance");
+        CHECK(memcmp(dxa.contents, dxc.contents, xbytes) == 0,
+              "auto sdtw batch dx differs from the cpu dx");
+        CHECK(memcmp(dya.contents, dyc.contents, ybytes) == 0,
+              "auto sdtw batch dy differs from the cpu dy");
+    }
+
+    // The other side of the cut: B=256 T=512 K=32 is a GPU/HETERO shape and
+    // must not report a pure CPU run.
+    {
+        const uint32_t B = 256u, T = 512u, K = 32u;
+        bm_seq_crf_desc d = {B, T, K};
+        id<MTLBuffer> emit = mk_sh(dev, (size_t)B * T * K * 4u);
+        id<MTLBuffer> trans = mk_sh(dev, (size_t)K * K * 4u);
+        id<MTLBuffer> path = mk_sh(dev, (size_t)B * T * 4u);
+        id<MTLBuffer> sc = mk_sh(dev, (size_t)B * 4u);
+        float *e = (float *)emit.contents;
+        for (size_t i = 0u; i < (size_t)B * T * K; i++) {
+            e[i] = rand_f32(&seed, 0.0f, 1.0f);
+        }
+        double gpu_ns = 0.0;
+        CHECK(bm_gpu_seq_viterbi_f32(eng_auto, &d, (__bridge void *)emit,
+                                    (__bridge void *)trans, NULL, NULL, NULL,
+                                    (__bridge void *)path, (__bridge void *)sc,
+                                    &gpu_ns) == BM_OK,
+              "auto viterbi large batch run");
+        CHECK(gpu_ns > 0.0,
+              "auto viterbi B=256 T=512 K=32 stayed on the CPU; the GPU is "
+              "3.9x faster on this shape");
+    }
+
+    bm_gpu_seq_free(eng_auto);
+    bm_gpu_seq_free(eng_cpu);
+}
+
 static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     const bm_seq_mode modes[2] = {BM_SEQ_GPU, BM_SEQ_HETERO};
@@ -2675,6 +2942,7 @@ int main(int argc, char **argv)
         }
         test_hw_gpu_and_tiers(dev, q);
         test_hw_private_buffer_matrix(dev, q);
+        test_hw_auto_cpu_bands(dev, q);
         test_hw_hetero_extreme_splits(dev, q);
         test_hw_single_cb_encode_canaries(dev, q);
         test_hw_tsan_stress(dev, q);
