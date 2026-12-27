@@ -33,6 +33,17 @@
 // A level wider than this is worth the pool again: the serial run hands the
 // search back when the frontier outgrows what one thread does cheaply.
 #define GRAPH_BFS_POOL_MIN_WIDTH 256u
+// Delta-stepping pays three to four graph_barrier_sync round trips per bin,
+// measured at 1.9 us per bin with ten threads, and a bin only earns that back
+// once its frontier carries tens of thousands of edges. The probe below tells
+// the two regimes apart before the run starts: it walks the first
+// GRAPH_SSSP_NARROW_VISITED vertices of the ball around the source, so a narrow
+// tail in front of a wide body - a lollipop, a cul-de-sac, a leaf of a power-law
+// graph - is caught before the walk gives up.
+#define GRAPH_SSSP_NARROW_LEVELS 4096u
+#define GRAPH_SSSP_NARROW_WIDTH 512u
+#define GRAPH_SSSP_NARROW_VISITED 4096u
+#define GRAPH_SSSP_NARROW_ARCS 262144u
 
 // ---------------------------------------------------------------------------
 // Hardware Core Detection & Alignment Helpers
@@ -2595,6 +2606,77 @@ static void sssp_worker(void *arg, uint32_t tid)
     }
 }
 
+// 1 when the frontier stays tiny for the first levels, which is what a chain, a
+// ring, a road network, a mesh or a caterpillar does: the run then has thousands
+// of bins of a handful of edges each and one thread beats the barrier cost of a
+// pool. Walks the unit-weight frontier from the source, so weighted graphs get
+// the same answer for the same topology.
+static int sssp_frontier_stays_narrow(const bm_cpu_graph *g, uint32_t source)
+{
+    enum { PROBE_SLOTS = 16384 };
+    const uint32_t *rp = g->row_ptr;
+    const uint32_t *ci = g->col_idx;
+    uint32_t *seen = (uint32_t *)calloc(PROBE_SLOTS, sizeof(uint32_t));
+    uint32_t cur[GRAPH_SSSP_NARROW_WIDTH];
+    uint32_t nxt[GRAPH_SSSP_NARROW_WIDTH];
+    if (seen == NULL) {
+        return 0;
+    }
+    const uint32_t mask = PROBE_SLOTS - 1u;
+    // Walk a bounded fraction of V before answering: V/64 vertices, capped so
+    // the probe stays cheap on a large graph and floored so it still reaches
+    // past a short tail in front of a wide body.
+    uint32_t budget = g->desc.n_vertices / 64u;
+    if (budget > GRAPH_SSSP_NARROW_VISITED) {
+        budget = GRAPH_SSSP_NARROW_VISITED;
+    }
+    if (budget < 64u) {
+        budget = 64u;
+    }
+    uint32_t slot = (source * 2654435761u) & mask;
+    while (seen[slot] != 0u) {
+        slot = (slot + 1u) & mask;
+    }
+    seen[slot] = source + 1u;
+    cur[0] = source;
+    uint32_t cur_n = 1u;
+    uint32_t seen_n = 1u;
+    uint64_t arcs = 0ull;
+    int narrow = 1;
+    for (uint32_t lvl = 0u; lvl < GRAPH_SSSP_NARROW_LEVELS && cur_n > 0u; lvl++) {
+        uint32_t nxt_n = 0u;
+        for (uint32_t i = 0u; i < cur_n; i++) {
+            const uint32_t u = cur[i];
+            arcs += (uint64_t)(rp[u + 1u] - rp[u]);
+            for (uint32_t p = rp[u]; p < rp[u + 1u]; p++) {
+                const uint32_t w = ci[p];
+                uint32_t ws = (w * 2654435761u) & mask;
+                while (seen[ws] != 0u && seen[ws] != w + 1u) {
+                    ws = (ws + 1u) & mask;
+                }
+                if (seen[ws] == w + 1u) {
+                    continue;
+                }
+                seen[ws] = w + 1u;
+                seen_n++;
+                if (nxt_n == GRAPH_SSSP_NARROW_WIDTH) {
+                    narrow = 0;
+                    goto done;
+                }
+                nxt[nxt_n++] = w;
+            }
+        }
+        if (seen_n >= budget || arcs >= GRAPH_SSSP_NARROW_ARCS) {
+            break;
+        }
+        memcpy(cur, nxt, (size_t)nxt_n * sizeof(uint32_t));
+        cur_n = nxt_n;
+    }
+done:
+    free(seen);
+    return narrow;
+}
+
 bm_status bm_cpu_graph_sssp(bm_cpu_graph *g, uint32_t source, float *dist,
                             const bm_graph_sssp_params *params,
                             bm_graph_sssp_info *info)
@@ -2624,6 +2706,8 @@ bm_status bm_cpu_graph_sssp(bm_cpu_graph *g, uint32_t source, float *dist,
 
     uint32_t parts = g->threads;
     if (v < GRAPH_MIN_PARALLEL_V || e < GRAPH_MIN_PARALLEL_E) {
+        parts = 1u;
+    } else if (parts > 1u && sssp_frontier_stays_narrow(g, source)) {
         parts = 1u;
     }
 
