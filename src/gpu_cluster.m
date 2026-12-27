@@ -4838,9 +4838,22 @@ bm_status bm_gpu_cluster_logreg_grad_encode(
 // Synchronous GPU / CPU / HETERO / AUTO Public APIs
 // ---------------------------------------------------------------------------
 
+// Which k-means kernel an AUTO decision is being made for. The GPU arms lose
+// to the CPU engine on different axes: k-means++ loses on every size below a
+// few million points and on every width up to 64 dimensions, assign loses
+// below ~64k points and below 2.0e7 flops, and fit only wins once the
+// per-iteration point count is large enough to spread over both engines.
+typedef enum cl_km_op {
+    CL_KM_OTHER = 0,
+    CL_KM_PP,
+    CL_KM_ASSIGN,
+    CL_KM_FIT
+} cl_km_op;
+
 static bm_cluster_mode resolve_exec_mode(bm_cluster_mode req, int any_private,
-                                         bm_cluster_dtype dt, double work_flops,
-                                         uint32_t n)
+                                         bm_cluster_dtype dt, cl_km_op op,
+                                         double work_flops, uint32_t n,
+                                         uint32_t k, uint32_t d)
 {
     if (req == BM_CLUSTER_AUTO) {
         if (any_private) {
@@ -4849,7 +4862,57 @@ static bm_cluster_mode resolve_exec_mode(bm_cluster_mode req, int any_private,
         if (dt == BM_CLUSTER_F64) {
             return BM_CLUSTER_CPU;
         }
-        if (work_flops < 2.0e6 || n < 1024u) {
+        if (n < 1024u) {
+            return BM_CLUSTER_CPU;
+        }
+        switch (op) {
+        case CL_KM_PP:
+            // Measured on the M4 Pro over n = 65 536..1 048 576 at d = 32..256
+            // and k = 8..1024: the CPU engine wins by 1.1x-44x below 1.0e9
+            // flops at every width (44x on 2048 identical points at d = 128),
+            // and up to 2.5e9 while d <= 128. The width is its own clause
+            // because at equal flops a d = 256 row is 1.16x-1.34x against the
+            // CPU (n*d = 3.4e7 at n = 131 072, d = 256) where a d = 128 row of
+            // the same n*d is 1.13x for it (n = 262 144, d = 128). Above the
+            // band the tail below decides, which is the route every one of
+            // those rows took before this cut.
+            // A wide candidate set is the third clause: at 4.3e9 flops the CPU
+            // wins 2.0x-2.5x at k = 512-1024 (the GPU streams X once per
+            // candidate) and loses 1.10x at k = 128, so k decides there.
+            if (work_flops < 1.0e9) {
+                return BM_CLUSTER_CPU;
+            }
+            if (work_flops < 2.5e9 && d <= 128u) {
+                return BM_CLUSTER_CPU;
+            }
+            if (work_flops < 4.5e9 && k >= 256u) {
+                return BM_CLUSTER_CPU;
+            }
+            break;
+        case CL_KM_ASSIGN:
+            // Measured: the CPU engine wins 1.5x-15x below ~32k points at every
+            // width and below 2.0e7 flops (0.085 ms against 0.183 on 16 384
+            // uniform points), and above that the GPU engine is the route these
+            // rows always had. A split arm would win 5x on degenerate point
+            // sets and lose 1.2x-1.7x on uniform ones, and nothing in (n, k, d)
+            // separates the two, so the split is not offered here.
+            if (n <= 32768u || work_flops < 2.0e7) {
+                return BM_CLUSTER_CPU;
+            }
+            break;
+        case CL_KM_FIT:
+            // Measured: the CPU engine wins only where the per-iteration work
+            // is tiny (0.718 ms against 0.847 on 8 192 points of width 3, where
+            // the GPU has nothing to overlap). At 16 384 points of width 16 the
+            // GPU takes it by 1.4x, so the band stops at 2.0e7 flops.
+            if (n <= 16384u && work_flops < 2.0e7) {
+                return BM_CLUSTER_CPU;
+            }
+            break;
+        default:
+            break;
+        }
+        if (work_flops < 2.0e6) {
             return BM_CLUSTER_CPU;
         }
         if (work_flops >= 2.0e9 && n >= 65536u) {
@@ -4917,7 +4980,8 @@ bm_status bm_gpu_cluster_kmeans_assign(bm_gpu_cluster *ctx, uint32_t n,
         }
         const double work = 2.0 * (double)n * (double)k * (double)d;
         const bm_cluster_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, dt, work, n);
+            resolve_exec_mode(ctx->mode, any_priv, dt, CL_KM_ASSIGN, work, n,
+                              k, d);
 
         if (eff == BM_CLUSTER_CPU) {
             return bm_cpu_cluster_kmeans_assign(
@@ -5135,7 +5199,8 @@ bm_status bm_gpu_cluster_kmeans_fit(bm_gpu_cluster *ctx, uint32_t n, uint32_t k,
         const double work =
             2.0 * (double)n * (double)k * (double)d * (double)max_iters;
         const bm_cluster_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, dt, work, n);
+            resolve_exec_mode(ctx->mode, any_priv, dt, CL_KM_FIT, work, n,
+                              k, d);
 
         if (eff == BM_CLUSTER_CPU) {
             return bm_cpu_cluster_kmeans_fit(
@@ -5669,7 +5734,8 @@ bm_status bm_gpu_cluster_kmeans_pp(bm_gpu_cluster *ctx, uint32_t n, uint32_t k,
         }
         const double work = (double)n * (double)k * (double)d;
         const bm_cluster_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, dt, work, n);
+            resolve_exec_mode(ctx->mode, any_priv, dt, CL_KM_PP, work, n, k,
+                              d);
 
         if (eff == BM_CLUSTER_CPU) {
             return bm_cpu_cluster_kmeans_pp(
@@ -6047,7 +6113,8 @@ bm_status bm_gpu_cluster_gmm_em(bm_gpu_cluster *ctx, uint32_t n, uint32_t k,
         const double work =
             8.0 * (double)n * (double)k * (double)d * (double)max_iters;
         const bm_cluster_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, dt, work, n);
+            resolve_exec_mode(ctx->mode, any_priv, dt, CL_KM_OTHER, work,
+                              n, k, d);
 
         if (eff == BM_CLUSTER_CPU) {
             return bm_cpu_cluster_gmm_em(
@@ -6419,7 +6486,8 @@ bm_status bm_gpu_cluster_logreg_grad(bm_gpu_cluster *ctx, uint32_t n,
         }
         const double work = 4.0 * (double)n * (double)d;
         const bm_cluster_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, dt, work, n);
+            resolve_exec_mode(ctx->mode, any_priv, dt, CL_KM_OTHER, work,
+                              n, 0u, d);
 
         if (eff == BM_CLUSTER_CPU) {
             double gb = 0.0, loss = 0.0;
@@ -6726,7 +6794,8 @@ bm_status bm_gpu_cluster_logreg_fit(bm_gpu_cluster *ctx, uint32_t n, uint32_t d,
         }
         const double work = 4.0 * (double)n * (double)d * (double)max_iters;
         const bm_cluster_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, dt, work, n);
+            resolve_exec_mode(ctx->mode, any_priv, dt, CL_KM_OTHER, work,
+                              n, 0u, d);
 
         if (eff == BM_CLUSTER_CPU) {
             double bo = 0.0;

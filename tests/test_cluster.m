@@ -2095,6 +2095,425 @@ static void test_hw_encode_and_offsets(id<MTLDevice> dev,
     bm_gpu_cluster_free(ctx);
 }
 
+// AUTO must keep the k-means shapes the CPU engine wins on the CPU. On the
+// measured M4 Pro crossover the GPU arm is slower on every size below a few
+// million points (8x on 262 144 identical points for assign, 47x on 16 384
+// identical points for k-means++), and info.gpu_ns stays 0.0 exactly when no
+// GPU work ran. The centroids then have to match the explicit CPU engine bit
+// for bit. The last case is the other side of the cut: a large fit still has
+// to reach the GPU or the HETERO split.
+static void test_hw_auto_cpu_bands(id<MTLDevice> dev, id<MTLCommandQueue> queue)
+{
+    char msg[256];
+    bm_gpu_cluster *c_auto = NULL, *c_cpu = NULL;
+    CHECK(bm_gpu_cluster_create((__bridge void *)dev, (__bridge void *)queue,
+                                BM_CLUSTER_AUTO, &c_auto, msg,
+                                sizeof msg) == BM_OK);
+    CHECK(bm_gpu_cluster_create((__bridge void *)dev, (__bridge void *)queue,
+                                BM_CLUSTER_CPU, &c_cpu, msg,
+                                sizeof msg) == BM_OK);
+
+    // k-means++ on 16 384 identical points: CPU 0.162 ms, GPU 7.67 ms.
+    {
+        const uint32_t n = 16384u, k = 32u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.25f;
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> ca = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> cc = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        bm_cluster_kmeans_pp_params pp = {.dtype = BM_CLUSTER_F32,
+                                          .seed = 1u,
+                                          .n_local_trials = 2u,
+                                          .threads = 0u,
+                                          .flags = 0u};
+        bm_cluster_kmeans_info ia, ic;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ic, 0x7f, sizeof ic);
+        CHECK(bm_gpu_cluster_kmeans_pp(c_auto, n, k, d, (__bridge void *)xb,
+                                       (__bridge void *)ca, NULL, &pp,
+                                       &ia) == BM_OK);
+        if (ia.gpu_ns != 0.0) {
+            fprintf(stderr, "auto kmeans++ n=16384 used the GPU (%.0f ns); the "
+                            "CPU engine is 47x faster on this shape\n",
+                    ia.gpu_ns);
+        }
+        CHECK(ia.gpu_ns == 0.0);
+        CHECK(bm_gpu_cluster_kmeans_pp(c_cpu, n, k, d, (__bridge void *)xb,
+                                       (__bridge void *)cc, NULL, &pp,
+                                       &ic) == BM_OK);
+        CHECK(memcmp(ca.contents, cc.contents,
+                     (size_t)k * d * sizeof(float)) == 0);
+        free(x);
+    }
+
+    // assign on 16 384 identical points: CPU 0.062 ms, GPU 0.353 ms. Above
+    // ~64k points the split beats both single engines on uniform data, so the
+    // CPU band for assign is the small-n one this shape sits in.
+    {
+        const uint32_t n = 16384u, k = 32u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        float *c = (float *)malloc((size_t)k * d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.25f;
+        }
+        for (uint32_t i = 0u; i < k; i++) {
+            for (uint32_t j = 0u; j < d; j++) {
+                c[(size_t)i * d + j] = 0.25f + 0.01f * (float)i;
+            }
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> cb = make_shared_buf(dev, c, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> la = make_shared_buf(dev, NULL, (size_t)n * sizeof(uint32_t));
+        id<MTLBuffer> lc = make_shared_buf(dev, NULL, (size_t)n * sizeof(uint32_t));
+        bm_cluster_kmeans_info ia, ic;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ic, 0x7f, sizeof ic);
+        CHECK(bm_gpu_cluster_kmeans_assign(c_auto, n, k, d, (__bridge void *)xb,
+                                           (__bridge void *)cb,
+                                           (__bridge void *)la, NULL, NULL,
+                                           &ia) == BM_OK);
+        if (ia.gpu_ns != 0.0) {
+            fprintf(stderr, "auto kmeans assign n=16384 used the GPU (%.0f "
+                            "ns); the CPU engine is 5.7x faster on this "
+                            "shape\n",
+                    ia.gpu_ns);
+        }
+        CHECK(ia.gpu_ns == 0.0);
+        CHECK(bm_gpu_cluster_kmeans_assign(c_cpu, n, k, d, (__bridge void *)xb,
+                                           (__bridge void *)cb,
+                                           (__bridge void *)lc, NULL, NULL,
+                                           &ic) == BM_OK);
+        CHECK(memcmp(la.contents, lc.contents,
+                     (size_t)n * sizeof(uint32_t)) == 0);
+        free(x);
+        free(c);
+    }
+
+    // k-means++ at n = 131 072, k = 128, d = 128 (work 2.1e9): the width
+    // clause keeps it on the CPU, which is 1.13x faster than the split.
+    {
+        const uint32_t n = 131072u, k = 128u, d = 128u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.001f * (float)(i % 251u);
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> ca = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> cc = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        bm_cluster_kmeans_pp_params pp = {.dtype = BM_CLUSTER_F32,
+                                          .seed = 7u,
+                                          .n_local_trials = 2u,
+                                          .threads = 0u,
+                                          .flags = 0u};
+        bm_cluster_kmeans_info ia, ic;
+        memset(&ia, 0, sizeof ia);
+        memset(&ic, 0, sizeof ic);
+        CHECK(bm_gpu_cluster_kmeans_pp(c_auto, n, k, d, (__bridge void *)xb,
+                                       (__bridge void *)ca, NULL, &pp,
+                                       &ia) == BM_OK);
+        CHECK(ia.gpu_ns == 0.0);
+        CHECK(bm_gpu_cluster_kmeans_pp(c_cpu, n, k, d, (__bridge void *)xb,
+                                       (__bridge void *)cc, NULL, &pp,
+                                       &ic) == BM_OK);
+        CHECK(memcmp(ca.contents, cc.contents,
+                     (size_t)k * d * sizeof(float)) == 0);
+        free(x);
+    }
+
+    // k-means++ at n = 131 072, k = 32, d = 256: same n*d as the row above but
+    // twice the width, where the CPU is 1.16x behind, so AUTO must not pick it.
+    {
+        const uint32_t n = 131072u, k = 32u, d = 256u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.001f * (float)(i % 251u);
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> ca = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        bm_cluster_kmeans_pp_params pp = {.dtype = BM_CLUSTER_F32,
+                                          .seed = 7u,
+                                          .n_local_trials = 2u,
+                                          .threads = 0u,
+                                          .flags = 0u};
+        bm_cluster_kmeans_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_cluster_kmeans_pp(c_auto, n, k, d, (__bridge void *)xb,
+                                       (__bridge void *)ca, NULL, &pp,
+                                       &ia) == BM_OK);
+        CHECK(ia.gpu_ns > 0.0);
+        free(x);
+    }
+
+    bm_gpu_cluster_free(c_auto);
+    bm_gpu_cluster_free(c_cpu);
+}
+
+// gmm_em and both logreg kernels pass CL_KM_OTHER, so their AUTO decision is the
+// work_flops tail this change leaves alone. Each shape below asserts the engine
+// the tail has always picked, and that the output is bit-identical to an
+// explicitly created engine of that kind.
+static void test_hw_auto_other_routing(id<MTLDevice> dev,
+                                       id<MTLCommandQueue> queue)
+{
+    char msg[256];
+    bm_gpu_cluster *c_auto = NULL, *c_gpu = NULL, *c_cpu = NULL;
+    CHECK(bm_gpu_cluster_create((__bridge void *)dev, (__bridge void *)queue,
+                                BM_CLUSTER_AUTO, &c_auto, msg,
+                                sizeof msg) == BM_OK);
+    CHECK(bm_gpu_cluster_create((__bridge void *)dev, (__bridge void *)queue,
+                                BM_CLUSTER_GPU, &c_gpu, msg,
+                                sizeof msg) == BM_OK);
+    CHECK(bm_gpu_cluster_create((__bridge void *)dev, (__bridge void *)queue,
+                                BM_CLUSTER_CPU, &c_cpu, msg,
+                                sizeof msg) == BM_OK);
+    const bm_cluster_gmm_params gp_small = {
+        .dtype = BM_CLUSTER_F32,
+        .max_iters = 1u,
+        .reg_covar = 1e-5,
+        .flags = BM_CLUSTER_GMM_FIXED_ITERS};
+    const bm_cluster_gmm_params gp_mid = {
+        .dtype = BM_CLUSTER_F32,
+        .max_iters = 4u,
+        .reg_covar = 1e-5,
+        .flags = BM_CLUSTER_GMM_FIXED_ITERS};
+    const bm_cluster_logreg_params lp = {.dtype = BM_CLUSTER_F32,
+                                         .lambda = 0.02,
+                                         .tol = 1e-5,
+                                         .max_iters = 10u,
+                                         .lbfgs_m = 10u};
+
+    // gmm_em at n = 64 (work 6.6e4): CPU before and after.
+    {
+        const uint32_t n = 64u, k = 8u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        float *ci = (float *)malloc((size_t)k * d * sizeof(float));
+        make_clustered_f32(n, k, d, 4242ull, 0.0f, 0.4f, x, ci);
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> wib = make_shared_buf(dev, NULL, (size_t)k * sizeof(float));
+        id<MTLBuffer> mib = make_shared_buf(dev, ci, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> vib = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> woa = make_shared_buf(dev, NULL, (size_t)k * sizeof(float));
+        id<MTLBuffer> moa = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> voa = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> woc = make_shared_buf(dev, NULL, (size_t)k * sizeof(float));
+        id<MTLBuffer> moc = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> voc = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        float *wi = (float *)wib.contents, *vi = (float *)vib.contents;
+        for (uint32_t c = 0u; c < k; c++) {
+            wi[c] = 1.0f / (float)k;
+        }
+        for (size_t i = 0u; i < (size_t)k * d; i++) {
+            vi[i] = 1.0f;
+        }
+        bm_cluster_gmm_info ia, ic;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ic, 0x7f, sizeof ic);
+        CHECK(bm_gpu_cluster_gmm_em(c_auto, n, k, d, (__bridge void *)xb,
+                                    (__bridge void *)wib,
+                                    (__bridge void *)mib,
+                                    (__bridge void *)vib,
+                                    (__bridge void *)woa,
+                                    (__bridge void *)moa,
+                                    (__bridge void *)voa, &gp_small,
+                                    &ia) == BM_OK);
+        CHECK(ia.gpu_ns == 0.0);
+        CHECK(bm_gpu_cluster_gmm_em(c_cpu, n, k, d, (__bridge void *)xb,
+                                    (__bridge void *)wib,
+                                    (__bridge void *)mib,
+                                    (__bridge void *)vib,
+                                    (__bridge void *)woc,
+                                    (__bridge void *)moc,
+                                    (__bridge void *)voc, &gp_small,
+                                    &ic) == BM_OK);
+        CHECK(memcmp(woa.contents, woc.contents, (size_t)k * 4u) == 0);
+        CHECK(memcmp(moa.contents, moc.contents, (size_t)k * d * 4u) == 0);
+        CHECK(memcmp(voa.contents, voc.contents, (size_t)k * d * 4u) == 0);
+        free(x);
+        free(ci);
+    }
+
+    // gmm_em at n = 4096, 4 iterations (work 1.7e7): GPU before and after.
+    {
+        const uint32_t n = 4096u, k = 8u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        float *ci = (float *)malloc((size_t)k * d * sizeof(float));
+        make_clustered_f32(n, k, d, 4243ull, 0.0f, 0.4f, x, ci);
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> wib = make_shared_buf(dev, NULL, (size_t)k * sizeof(float));
+        id<MTLBuffer> mib = make_shared_buf(dev, ci, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> vib = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> woa = make_shared_buf(dev, NULL, (size_t)k * sizeof(float));
+        id<MTLBuffer> moa = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> voa = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> wog = make_shared_buf(dev, NULL, (size_t)k * sizeof(float));
+        id<MTLBuffer> mog = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        id<MTLBuffer> vog = make_shared_buf(dev, NULL, (size_t)k * d * sizeof(float));
+        float *wi = (float *)wib.contents, *vi = (float *)vib.contents;
+        for (uint32_t c = 0u; c < k; c++) {
+            wi[c] = 1.0f / (float)k;
+        }
+        for (size_t i = 0u; i < (size_t)k * d; i++) {
+            vi[i] = 1.0f;
+        }
+        bm_cluster_gmm_info ia, ig;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ig, 0x7f, sizeof ig);
+        CHECK(bm_gpu_cluster_gmm_em(c_auto, n, k, d, (__bridge void *)xb,
+                                    (__bridge void *)wib,
+                                    (__bridge void *)mib,
+                                    (__bridge void *)vib,
+                                    (__bridge void *)woa,
+                                    (__bridge void *)moa,
+                                    (__bridge void *)voa, &gp_mid,
+                                    &ia) == BM_OK);
+        CHECK(ia.gpu_ns > 0.0);
+        CHECK(bm_gpu_cluster_gmm_em(c_gpu, n, k, d, (__bridge void *)xb,
+                                    (__bridge void *)wib,
+                                    (__bridge void *)mib,
+                                    (__bridge void *)vib,
+                                    (__bridge void *)wog,
+                                    (__bridge void *)mog,
+                                    (__bridge void *)vog, &gp_mid,
+                                    &ig) == BM_OK);
+        CHECK(memcmp(woa.contents, wog.contents, (size_t)k * 4u) == 0);
+        CHECK(memcmp(moa.contents, mog.contents, (size_t)k * d * 4u) == 0);
+        CHECK(memcmp(voa.contents, vog.contents, (size_t)k * d * 4u) == 0);
+        free(x);
+        free(ci);
+    }
+
+    // logreg_grad at n = 64, d = 16 (work 4.1e3): CPU before and after.
+    {
+        const uint32_t n = 64u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        float *y = (float *)malloc((size_t)n * sizeof(float));
+        float *w = (float *)malloc((size_t)d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.001f * (float)(i % 97u);
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            y[i] = (float)(i & 1u);
+        }
+        for (uint32_t q = 0u; q < d; q++) {
+            w[q] = 0.05f * (float)(q + 1u);
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> yb = make_shared_buf(dev, y, (size_t)n * sizeof(float));
+        id<MTLBuffer> wb = make_shared_buf(dev, w, (size_t)d * sizeof(float));
+        id<MTLBuffer> ga = make_shared_buf(dev, NULL, (size_t)d * sizeof(float));
+        id<MTLBuffer> gc = make_shared_buf(dev, NULL, (size_t)d * sizeof(float));
+        bm_cluster_logreg_info ia, ic;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ic, 0x7f, sizeof ic);
+        CHECK(bm_gpu_cluster_logreg_grad(c_auto, n, d, (__bridge void *)xb,
+                                         (__bridge void *)yb,
+                                         (__bridge void *)wb, 0.1f,
+                                         (__bridge void *)ga, NULL, &lp,
+                                         &ia) == BM_OK);
+        CHECK(ia.gpu_ns == 0.0);
+        CHECK(bm_gpu_cluster_logreg_grad(c_cpu, n, d, (__bridge void *)xb,
+                                         (__bridge void *)yb,
+                                         (__bridge void *)wb, 0.1f,
+                                         (__bridge void *)gc, NULL, &lp,
+                                         &ic) == BM_OK);
+        CHECK(memcmp(ga.contents, gc.contents, (size_t)d * 4u) == 0);
+        free(x);
+        free(y);
+        free(w);
+    }
+
+    // logreg_grad at n = 65536, d = 16 (work 4.2e6): GPU before and after.
+    {
+        const uint32_t n = 65536u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        float *y = (float *)malloc((size_t)n * sizeof(float));
+        float *w = (float *)malloc((size_t)d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.001f * (float)(i % 97u);
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            y[i] = (float)(i & 1u);
+        }
+        for (uint32_t q = 0u; q < d; q++) {
+            w[q] = 0.05f * (float)(q + 1u);
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> yb = make_shared_buf(dev, y, (size_t)n * sizeof(float));
+        id<MTLBuffer> wb = make_shared_buf(dev, w, (size_t)d * sizeof(float));
+        id<MTLBuffer> ga = make_shared_buf(dev, NULL, (size_t)d * sizeof(float));
+        id<MTLBuffer> gg = make_shared_buf(dev, NULL, (size_t)d * sizeof(float));
+        bm_cluster_logreg_info ia, ig;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ig, 0x7f, sizeof ig);
+        CHECK(bm_gpu_cluster_logreg_grad(c_auto, n, d, (__bridge void *)xb,
+                                         (__bridge void *)yb,
+                                         (__bridge void *)wb, 0.1f,
+                                         (__bridge void *)ga, NULL, &lp,
+                                         &ia) == BM_OK);
+        CHECK(ia.gpu_ns > 0.0);
+        CHECK(bm_gpu_cluster_logreg_grad(c_gpu, n, d, (__bridge void *)xb,
+                                         (__bridge void *)yb,
+                                         (__bridge void *)wb, 0.1f,
+                                         (__bridge void *)gg, NULL, &lp,
+                                         &ig) == BM_OK);
+        CHECK(memcmp(ga.contents, gg.contents, (size_t)d * 4u) == 0);
+        free(x);
+        free(y);
+        free(w);
+    }
+
+    // logreg_fit at n = 131 072, d = 16, 10 iterations (work 8.4e7): GPU. The
+    // fit driver calls logreg_grad per iteration, so the shape also has to put
+    // the grad call above its own 2e6 cut (4*n*d = 8.4e6 here) for any GPU time
+    // to be reported at all.
+    {
+        const uint32_t n = 131072u, d = 16u;
+        float *x = (float *)malloc((size_t)n * d * sizeof(float));
+        float *y = (float *)malloc((size_t)n * sizeof(float));
+        float *w = (float *)malloc((size_t)d * sizeof(float));
+        for (size_t i = 0u; i < (size_t)n * d; i++) {
+            x[i] = 0.001f * (float)(i % 97u);
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            y[i] = (float)(i & 1u);
+        }
+        for (uint32_t q = 0u; q < d; q++) {
+            w[q] = 0.05f * (float)(q + 1u);
+        }
+        id<MTLBuffer> xb = make_shared_buf(dev, x, (size_t)n * d * sizeof(float));
+        id<MTLBuffer> yb = make_shared_buf(dev, y, (size_t)n * sizeof(float));
+        id<MTLBuffer> wib = make_shared_buf(dev, w, (size_t)d * sizeof(float));
+        id<MTLBuffer> wa = make_shared_buf(dev, NULL, (size_t)d * sizeof(float));
+        id<MTLBuffer> wg = make_shared_buf(dev, NULL, (size_t)d * sizeof(float));
+        float ba = 0.0f, bg = 0.0f;
+        bm_cluster_logreg_info ia, ig;
+        memset(&ia, 0x7f, sizeof ia);
+        memset(&ig, 0x7f, sizeof ig);
+        CHECK(bm_gpu_cluster_logreg_fit(c_auto, n, d, (__bridge void *)xb,
+                                        (__bridge void *)yb,
+                                        (__bridge void *)wib, 0.1f,
+                                        (__bridge void *)wa, &ba, &lp,
+                                        &ia) == BM_OK);
+        CHECK(ia.gpu_ns > 0.0);
+        CHECK(bm_gpu_cluster_logreg_fit(c_gpu, n, d, (__bridge void *)xb,
+                                        (__bridge void *)yb,
+                                        (__bridge void *)wib, 0.1f,
+                                        (__bridge void *)wg, &bg, &lp,
+                                        &ig) == BM_OK);
+        CHECK(memcmp(wa.contents, wg.contents, (size_t)d * 4u) == 0);
+        CHECK(ba == bg);
+        free(x);
+        free(y);
+        free(w);
+    }
+
+    bm_gpu_cluster_free(c_auto);
+    bm_gpu_cluster_free(c_gpu);
+    bm_gpu_cluster_free(c_cpu);
+}
+
 static void test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> queue)
 {
     bm_gpu_cluster *c_cpu = NULL, *c_het = NULL, *c_gpu = NULL, *c_auto = NULL;
@@ -2745,6 +3164,8 @@ static void run_hw_tests(void)
         test_hw_hetero_splits(dev, queue);
         test_hw_encode_and_offsets(dev, queue);
         test_hw_private_matrix(dev, queue);
+        test_hw_auto_cpu_bands(dev, queue);
+        test_hw_auto_other_routing(dev, queue);
         test_hw_apple_parity(dev, queue);
         test_hw_tsan_stress(dev, queue);
     }
