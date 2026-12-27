@@ -6510,6 +6510,30 @@ bm_status bm_gpu_comb_pt_f32_encode(
     }
 }
 
+// One threadgroup per replica with a threadgroup_barrier between spins, so the
+// GPU cost is nearly flat in replicas once the grid is wider than the machine
+// (n=256, 64 sweeps: 9.6 ms at 8 replicas, 10.1 ms at 256) while the CPU engine
+// grows with replicas over its ten threads and keeps an incrementally updated
+// local field. The CPU engine is faster on 40 of the 44 measured shapes (n
+// 64..4096, replicas 1..1024, sweeps 16..256, swap_interval 1 and 20, random /
+// ferromagnetic / frustrated / dilute / chain couplings): by 1.10x at n=256
+// with 256 replicas, 6.4x at n=4096, 20.1x with a ferromagnetic coupling at
+// n=2048 and 34x with a single replica. The GPU only wins for lattices of a few
+// hundred spins with a ladder the CPU runs in many waves, and that window is
+// narrow: measured at 128 spins with 512 replicas the CPU is 1.85x ahead and at
+// 192 it is 1.08-1.42x ahead, at 256 the GPU is 1.44-1.70x ahead and at 320 it
+// is 1.32x ahead, from 384 up the CPU is ahead again. Hence the band below;
+// outside it the CPU engine runs every replica.
+#define PT_GPU_MIN_REPLICAS 512u
+#define PT_GPU_MIN_N 256u
+#define PT_GPU_MAX_N 320u
+
+static int pt_wants_gpu(const bm_comb_pt_desc *desc)
+{
+    return desc->n >= PT_GPU_MIN_N && desc->n <= PT_GPU_MAX_N &&
+           (uint64_t)desc->replicas >= (uint64_t)PT_GPU_MIN_REPLICAS;
+}
+
 bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                              void *J_ptr, void *h_ptr, void *init_ptr,
                              void *sp_ptr, void *en_ptr, void *mn_ptr,
@@ -6574,13 +6598,17 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
         const uint32_t n = desc->n, R = desc->replicas;
         const uint64_t work = (uint64_t)n * n * R * desc->sweeps;
         const uint32_t nt = resolve_threads(params, work);
+        const int gpu_ok = pt_wants_gpu(desc);
         bm_comb_mode eff = ctx->mode;
         if (eff == BM_COMB_AUTO) {
-            eff = (!has_priv && work < 2000000ull) ? BM_COMB_CPU : BM_COMB_GPU;
+            eff = (!has_priv && !gpu_ok) ? BM_COMB_CPU : BM_COMB_GPU;
         }
         const uint64_t step = lcm_u64(cacheline_step_u64(n), 32ull);
         const uint32_t sw_int =
             desc->swap_interval == 0u ? 1u : desc->swap_interval;
+        if (eff == BM_COMB_HETERO && !gpu_ok) {
+            eff = BM_COMB_CPU;
+        }
         if (eff == BM_COMB_HETERO &&
             (R <= step || (ctx->user_split_frac == 0.0f && sw_int < 8u &&
                            desc->sweeps >= 32u))) {
