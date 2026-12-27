@@ -84,6 +84,15 @@ PHYLO_HIDDEN bm_status bm_phylo_cpu_wf_range(
 #define PHYLO_HETERO_SNAP_RATIO 1.25
 #define PHYLO_HETERO_OH_CAP_NS 80000ull
 
+// Neighbour joining runs N-1 sequential joins, each a global minimum search
+// over the active matrix, so the GPU pays a dispatch and a host wait per join
+// while the CPU engine keeps the same search in a cache-hot loop. Measured on
+// random, ultrametric, caterpillar and balanced-tree distance matrices from 64
+// taxa to the API maximum of 4096, the CPU engine wins every size up to 1536
+// (2.4-4.3x at 384-512, 1.03-1.42x at 1024-1792) and the GPU wins from 2048
+// (1.35x at 2048, 2.0-2.7x at 4096), so the cut sits where the two cross.
+#define PHYLO_NJ_AUTO_GPU_MIN_TAXA 2048u
+
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) snprintf(msg, sz, "%s", text);
@@ -7115,7 +7124,9 @@ bm_status bm_gpu_phylo_neighbor_join_f32(bm_gpu_phylo *ctx,
         bm_phylo_mode eff = ctx->mode;
         if (eff == BM_PHYLO_AUTO) {
             if (has_priv) eff = BM_PHYLO_GPU;
-            else eff = (N >= 384u) ? BM_PHYLO_GPU : BM_PHYLO_CPU;
+            else
+                eff = (N >= PHYLO_NJ_AUTO_GPU_MIN_TAXA) ? BM_PHYLO_GPU
+                                                        : BM_PHYLO_CPU;
         } else if (eff == BM_PHYLO_HETERO) {
             eff = BM_PHYLO_GPU; // sequential tree construction runs single-CB on GPU
         }

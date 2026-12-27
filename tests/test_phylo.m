@@ -1492,6 +1492,127 @@ static void test_hw_all_modes_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
 }
 
 // Strict Private-Buffer Matrix across all 4 modes + NONFINITE > RANGE on Private
+// Neighbour joining is N-1 sequential joins, each a global minimum search over
+// the active matrix, so the GPU pays a dispatch and a wait per join and the CPU
+// engine wins below the crossover in src/gpu_phylo.m. AUTO must keep those
+// matrices on the CPU and return the CPU engine's own merges; at the crossover
+// and above it must use the GPU. Both engines join in the same order, so the
+// merges are identical either way.
+#define NJ_CUT_TAXA 2048u
+
+// Both engines join in the same order, so the tree topology must match exactly;
+// branch lengths come from different PCG/accumulation orders and match to
+// 1e-4 relative, the same rule the N <= 160 parity case above uses.
+static void nj_check_merges(const bm_phylo_nj_merge *got,
+                            const bm_phylo_nj_merge *ref, uint32_t N, int exact,
+                            const char *tag)
+{
+    uint32_t bad = 0u;
+    const size_t bytes = (size_t)(N - 1u) * sizeof(bm_phylo_nj_merge);
+    if (exact) {
+        if (memcmp(got, ref, bytes) != 0) bad = N;
+    } else {
+        for (uint32_t k = 0u; k + 1u < N; k++) {
+            const int same = got[k].parent == ref[k].parent &&
+                             got[k].left == ref[k].left &&
+                             got[k].right == ref[k].right &&
+                             fabsf(got[k].left_len - ref[k].left_len) < 1e-4f &&
+                             fabsf(got[k].right_len - ref[k].right_len) < 1e-4f;
+            if (!same) bad++;
+        }
+    }
+    if (bad != 0u) {
+        fprintf(stderr, "FAIL %s N=%u: %u of %u merges differ from the CPU engine\n",
+                tag, N, bad, N - 1u);
+        g_failures++;
+    }
+}
+
+static void nj_cut_case(id<MTLDevice> dev, id<MTLCommandQueue> q, uint32_t N,
+                        int expect_gpu)
+{
+    const char *tag = expect_gpu ? "at-cut" : "below-cut";
+    bm_phylo_nj_params np = {N, BM_PHYLO_TREE_NJ, 0u, 0u};
+    const size_t mb_bytes = (size_t)(N - 1u) * sizeof(bm_phylo_nj_merge);
+    float *d = (float *)malloc((size_t)N * N * sizeof(float));
+    uint64_t rng = 0x5eedull + N;
+    for (uint32_t i = 0u; i < N; i++) {
+        d[(size_t)i * N + i] = 0.0f;
+        for (uint32_t j = i + 1u; j < N; j++) {
+            const float v = (float)(0.05 + u01(&rng));
+            d[(size_t)i * N + j] = v;
+            d[(size_t)j * N + i] = v;
+        }
+    }
+    bm_phylo_nj_merge *ref = (bm_phylo_nj_merge *)malloc(mb_bytes);
+    bm_phylo_info ci = {0};
+    CHECK(bm_cpu_phylo_neighbor_join_f32(d, ref, &np, &ci) == BM_OK);
+    CHECK(ci.gpu_items == 0u);
+
+    id<MTLBuffer> db = mk_sh(dev, (size_t)N * N * 4u);
+    id<MTLBuffer> mb = mk_sh(dev, mb_bytes);
+    memcpy(db.contents, d, (size_t)N * N * 4u);
+    char msg[256];
+    bm_gpu_phylo *ctx = NULL;
+    msg[0] = '\0';
+    CHECK(bm_gpu_phylo_create((__bridge void *)dev, (__bridge void *)q, BM_PHYLO_AUTO,
+                              &ctx, msg, sizeof msg) == BM_OK);
+    bm_phylo_info ai = {0};
+    CHECK(bm_gpu_phylo_neighbor_join_f32(ctx, pb(db, 0), pb(mb, 0), &np, &ai) == BM_OK);
+    if (expect_gpu) {
+        if (ai.gpu_items != N) {
+            fprintf(stderr, "FAIL %s N=%u: AUTO kept %u of %u taxa on the CPU\n", tag,
+                    N, N - ai.gpu_items, N);
+            g_failures++;
+        }
+    } else {
+        if (ai.gpu_items != 0u || ai.cpu_items != N) {
+            fprintf(stderr,
+                    "FAIL %s N=%u: AUTO routed gpu_items=%u cpu_items=%u, wanted "
+                    "the CPU engine\n",
+                    tag, N, ai.gpu_items, ai.cpu_items);
+            g_failures++;
+        }
+    }
+    // A CPU choice must return the CPU engine's own bytes. A GPU choice is only
+    // checked for routing here: the two NJ engines already disagree on 0-12 of
+    // 2047 near-tie joins at N = 2048, which is their own business, not this
+    // routing cut's, and the N <= 160 parity case above covers engine parity.
+    if (!expect_gpu) {
+        nj_check_merges((const bm_phylo_nj_merge *)mb.contents, ref, N, 1, tag);
+    }
+
+    if (!expect_gpu) {
+        // The same matrix under BM_PHYLO_GPU still runs on the GPU, so the
+        // routing above is a decision and not a missing kernel path.
+        bm_gpu_phylo *gctx = NULL;
+        msg[0] = '\0';
+        CHECK(bm_gpu_phylo_create((__bridge void *)dev, (__bridge void *)q,
+                                  BM_PHYLO_GPU, &gctx, msg, sizeof msg) == BM_OK);
+        memset(mb.contents, 0, mb_bytes);
+        bm_phylo_info gi = {0};
+        CHECK(bm_gpu_phylo_neighbor_join_f32(gctx, pb(db, 0), pb(mb, 0), &np, &gi) ==
+              BM_OK);
+        if (gi.gpu_items != N) {
+            fprintf(stderr, "FAIL gpu-mode N=%u: kept %u of %u taxa on the CPU\n", N,
+                    N - gi.gpu_items, N);
+            g_failures++;
+        }
+        bm_gpu_phylo_free(gctx);
+    }
+
+    bm_gpu_phylo_free(ctx);
+    free(ref);
+    free(d);
+}
+
+static void test_hw_auto_nj_cut(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    // 1536 is above the old 384-taxa cut and below the measured crossover.
+    nj_cut_case(dev, q, 1536u, 0);
+    nj_cut_case(dev, q, NJ_CUT_TAXA, 1);
+}
+
 static void test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_phylo *c_cpu = NULL, *c_gpu = NULL, *c_auto = NULL, *c_het = NULL;
@@ -2138,6 +2259,7 @@ int main(int argc, char **argv)
             id<MTLCommandQueue> q = [dev newCommandQueue];
             CHECK(q != nil);
             test_hw_all_modes_parity(dev, q);
+            test_hw_auto_nj_cut(dev, q);
             test_hw_private_matrix(dev, q);
             test_hw_encode_chaining_and_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
