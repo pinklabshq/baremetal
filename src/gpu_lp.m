@@ -58,6 +58,7 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_lp_qp_batch_range_f32(
 
 #define LP_SPIN_TIMEOUT_NS 60000000000ull
 #define LP_AUTO_MIN_GPU_WORK 200000.0
+#define LP_AUTO_MIN_GPU_PDLP_SIZE 120000.0
 #define LP_HETERO_CAL_CALLS 4u
 #define LP_HETERO_RATE_WEIGHT 0.5
 #define LP_HETERO_SNAP_RATIO 1.35
@@ -7437,6 +7438,16 @@ static uint64_t call_shape_key(const lp_call *call)
     return finish_key(h);
 }
 
+// Work that decides which engine runs a call when the mode is AUTO. For PDLP
+// the iteration count is deliberately absent: both engines pay it, so it does
+// not change which one is faster.
+static double call_pdlp_size(const lp_call *call)
+{
+    const bm_lp_pdlp_desc *d = (const bm_lp_pdlp_desc *)call->desc;
+    return ((double)d->nnz * 4.0 + (double)(d->n + d->m) * 8.0) *
+           (double)call->total_items;
+}
+
 static double call_item_work(const lp_call *call)
 {
     switch (call->op) {
@@ -8254,8 +8265,15 @@ static bm_status run_sync(bm_gpu_lp *ctx, lp_call *call,
     const double work = item_work * (double)call->total_items;
     bm_lp_mode eff = ctx->mode;
     if (eff == BM_LP_AUTO) {
-        eff = (!any_priv && work < LP_AUTO_MIN_GPU_WORK) ? BM_LP_CPU
-                                                         : BM_LP_GPU;
+        // Both PDLP engines pay a per-iteration cost proportional to the problem
+        // size, so the caller's iteration limit cancels out of the comparison and
+        // must not scale the gate: only nnz, n, m and the batch decide.
+        const int is_pdlp = (call->op == LP_OP_PDLP);
+        const double size_work =
+            is_pdlp ? call_pdlp_size(call) : work;
+        const double cut =
+            is_pdlp ? LP_AUTO_MIN_GPU_PDLP_SIZE : LP_AUTO_MIN_GPU_WORK;
+        eff = (!any_priv && size_work < cut) ? BM_LP_CPU : BM_LP_GPU;
     }
     if (eff == BM_LP_CPU) return cpu_full_op(call, params, info);
 
