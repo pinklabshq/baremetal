@@ -4198,6 +4198,38 @@ struct bm_gpu_xray {
     uint32_t next_evict[XR_HETERO_OPS];
 };
 
+static pthread_mutex_t g_xr_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built on the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// Two contexts on one device share the cache through the device-keyed lookup.
+// Once it exists the read is one acquire load, so a running encode never takes
+// the lock; the lock is only held to do the build itself.
+static BmXrayCache *xr_cache_msg(bm_gpu_xray *ctx, char *msg, size_t msg_sz)
+{
+    if (ctx == nil) return nil;
+    void *raw = __atomic_load_n((void **)(void *)&ctx->cache, __ATOMIC_ACQUIRE);
+    BmXrayCache *have = (__bridge BmXrayCache *)raw;
+    if (have != nil) return have;
+    pthread_mutex_lock(&g_xr_build_lock);
+    if (ctx->cache == nil) {
+        BmXrayCache *built = xray_get_cache(ctx->dev, msg, msg_sz);
+        if (built != nil) {
+            __atomic_store_n((void **)(void *)&ctx->cache, (__bridge void *)built,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    BmXrayCache *c = (__bridge BmXrayCache *)__atomic_load_n((void **)(void *)&ctx->cache,
+                                                            __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_xr_build_lock);
+    return c;
+}
+
+static BmXrayCache *xr_cache(bm_gpu_xray *ctx)
+{
+    return xr_cache_msg(ctx, NULL, 0u);
+}
+
 static uint64_t xr_shape_key(uint32_t op, uint64_t a, uint64_t b, uint64_t c,
                              uint64_t d)
 {
@@ -4453,17 +4485,22 @@ bm_status bm_gpu_xray_create(void *device, void *queue, bm_xray_mode mode,
             set_msg(message, message_size, "Metal command queue mismatch");
             return queue != NULL ? BM_ERR_ARG : BM_ERR_METAL;
         }
-        BmXrayCache *cache = xray_get_cache(dev, message, message_size);
-        if (cache == nil) return BM_ERR_METAL;
-
         bm_gpu_xray *ctx = (bm_gpu_xray *)calloc(1u, sizeof *ctx);
         if (ctx == NULL) return BM_ERR_MEMORY;
         ctx->dev = dev;
         ctx->queue = q;
         ctx->mode = mode;
-        ctx->cache = cache;
         ctx->pool = [BmXrayPool new];
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_XRAY_CPU && mode != BM_XRAY_AUTO &&
+        xr_cache_msg(ctx, message, message_size) == nil) {
+        bm_gpu_xray_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -4474,7 +4511,9 @@ void bm_gpu_xray_free(bm_gpu_xray *ctx)
     if (ctx == NULL) return;
     pthread_mutex_destroy(&ctx->cal_lock);
     ctx->pool = nil;
-    ctx->cache = nil;
+    // The cache is owned by the device-keyed table, not by this context,
+    // so clearing the field must not release it.
+    __atomic_store_n((void **)(void *)&ctx->cache, NULL, __ATOMIC_RELEASE);
     ctx->queue = nil;
     ctx->dev = nil;
     free(ctx);
@@ -4913,6 +4952,7 @@ static bm_status encode_sfac_range(
     const bm_xray_sfac_params *p, uint32_t r0, uint32_t r1, int want_stats,
     int host_init_stat)
 {
+    if (xr_cache(ctx) == nil) return BM_ERR_METAL;
     uint32_t nr = r1 - r0;
     XrSfacP sp;
     memset(&sp, 0, sizeof sp);
@@ -4930,7 +4970,7 @@ static bm_status encode_sfac_range(
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = xr_cache(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> bh = (__bridge id<MTLBuffer>)hkl.buf;
     id<MTLBuffer> ba = (__bridge id<MTLBuffer>)atoms.buf;
@@ -4941,9 +4981,9 @@ static bm_status encode_sfac_range(
     id<MTLBuffer> bf = (__bridge id<MTLBuffer>)fout.buf;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(XrStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, xr_cache(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_SFAC_VAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_SFAC_VAL]];
     [enc setBuffer:bh offset:hkl.off atIndex:0u];
     [enc setBuffer:ba offset:atoms.off atIndex:1u];
     [enc setBuffer:bt offset:atypes.off atIndex:2u];
@@ -4955,7 +4995,7 @@ static bm_status encode_sfac_range(
     [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_SFAC_EVAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_SFAC_EVAL]];
     [enc setBuffer:bh offset:hkl.off atIndex:0u];
     [enc setBuffer:ba offset:atoms.off atIndex:1u];
     [enc setBuffer:bt offset:atypes.off atIndex:2u];
@@ -4969,12 +5009,12 @@ static bm_status encode_sfac_range(
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, bf,
+        encode_reduce_stats(enc, xr_cache(ctx), bf,
                             fout.off + (size_t)r0 * 16u, nr, 4u, 2u, stat_b);
     }
     if (summary.buf != NULL) {
         XrSumP sum_p = {nr, p->n_atoms, fobs.buf ? 1u : 0u, 0u, 1u, 1u, nr, 0u};
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sum_p);
+        encode_write_summary(enc, xr_cache(ctx), stat_b, summary, &sum_p);
     }
     [enc endEncoding];
     return BM_OK;
@@ -4987,6 +5027,7 @@ static bm_status encode_debye_range(
     bm_xray_buf gr_out, bm_xray_buf summary, const bm_xray_debye_params *p,
     uint32_t q0, uint32_t q1, int do_gr, int want_stats, int host_init_stat)
 {
+    if (xr_cache(ctx) == nil) return BM_ERR_METAL;
     const uint32_t lnq = q1 - q0;
     const uint32_t n = p->n_atoms;
     uint32_t n_blocks = 1u;
@@ -5026,7 +5067,7 @@ static bm_status encode_debye_range(
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = xr_cache(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> ba = (__bridge id<MTLBuffer>)atoms.buf;
     id<MTLBuffer> bt = (__bridge id<MTLBuffer>)atypes.buf;
@@ -5039,9 +5080,9 @@ static bm_status encode_debye_range(
     size_t sq_off = sq_out.buf ? sq_out.off : 0u;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(XrStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, xr_cache(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_DEBYE_PREP]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_DEBYE_PREP]];
     [enc setBuffer:ba offset:atoms.off atIndex:0u];
     [enc setBuffer:bt offset:atypes.off atIndex:1u];
     [enc setBuffer:bc offset:cm.off atIndex:2u];
@@ -5056,7 +5097,7 @@ static bm_status encode_debye_range(
     [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_DEBYE_PAIRS]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_DEBYE_PAIRS]];
     [enc setBuffer:ba offset:atoms.off atIndex:0u];
     [enc setBuffer:bt offset:atypes.off atIndex:1u];
     [enc setBuffer:bq offset:q_in.off atIndex:2u];
@@ -5068,7 +5109,7 @@ static bm_status encode_debye_range(
     [enc dispatchThreadgroups:MTLSizeMake(n_blocks, div_up(lnq, 128u), 1u)
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_DEBYE_REDUCE]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_DEBYE_REDUCE]];
     [enc setBuffer:sc->_pv[PV_3] offset:0u atIndex:0u];
     [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
     [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:2u];
@@ -5082,7 +5123,7 @@ static bm_status encode_debye_range(
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
     if (do_gr && gr_out.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_DEBYE_GR]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_DEBYE_GR]];
         [enc setBuffer:bq offset:q_in.off atIndex:0u];
         [enc setBuffer:bsq offset:sq_off atIndex:1u];
         [enc setBuffer:br offset:r_in.off atIndex:2u];
@@ -5094,12 +5135,12 @@ static bm_status encode_debye_range(
     }
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, biq, iq_out.off + (size_t)q0 * 4u,
+        encode_reduce_stats(enc, xr_cache(ctx), biq, iq_out.off + (size_t)q0 * 4u,
                             lnq, 1u, 0u, stat_b);
     }
     if (summary.buf != NULL) {
         XrSumP sum_p = {lnq, n, 0u, 0u, 1u, 1u, lnq, 0u};
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sum_p);
+        encode_write_summary(enc, xr_cache(ctx), stat_b, summary, &sum_p);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5112,6 +5153,7 @@ static bm_status encode_riet_range(
     bm_xray_buf jout, bm_xray_buf summary, const bm_xray_rietveld_params *p,
     uint32_t s0, uint32_t s1, int want_stats, int host_init_stat)
 {
+    if (xr_cache(ctx) == nil) return BM_ERR_METAL;
     if (![sc ensurePrivSlot:PV_0 device:ctx->dev bytes:64u]) return BM_ERR_MEMORY;
     const uint32_t ns = s1 - s0;
     XrRietP rp;
@@ -5136,7 +5178,7 @@ static bm_status encode_riet_range(
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = xr_cache(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> btt = (__bridge id<MTLBuffer>)tt.buf;
     id<MTLBuffer> bpk = (__bridge id<MTLBuffer>)pks.buf;
@@ -5149,9 +5191,9 @@ static bm_status encode_riet_range(
     id<MTLBuffer> bjo = jout.buf ? (__bridge id<MTLBuffer>)jout.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(XrStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, xr_cache(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_RIET_VAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_RIET_VAL]];
     [enc setBuffer:btt offset:tt.off atIndex:0u];
     [enc setBuffer:bpk offset:pks.off atIndex:1u];
     [enc setBuffer:bpi offset:pin.off atIndex:2u];
@@ -5163,7 +5205,7 @@ static bm_status encode_riet_range(
     [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_RIET_SOLVE]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_RIET_SOLVE]];
     [enc setBuffer:btt offset:tt.off atIndex:0u];
     [enc setBuffer:bpk offset:pks.off atIndex:1u];
     [enc setBuffer:bpi offset:pin.off atIndex:2u];
@@ -5180,13 +5222,13 @@ static bm_status encode_riet_range(
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, byc,
+        encode_reduce_stats(enc, xr_cache(ctx), byc,
                             ycalc.off + (size_t)s0 * p->n_pts * 4u,
                             ns * p->n_pts, 1u, 0u, stat_b);
     }
     if (summary.buf != NULL) {
         XrSumP sum_p = {ns, p->max_iters, 3u, 0u, ns * p->n_pts, ns, ns * p->n_pts, 0u};
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sum_p);
+        encode_write_summary(enc, xr_cache(ctx), stat_b, summary, &sum_p);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5205,6 +5247,7 @@ static bm_status encode_cdi_core(
     bm_xray_buf errors_out, bm_xray_buf summary, const bm_xray_cdi3d_params *p,
     int want_stats, int host_init_stat)
 {
+    if (xr_cache(ctx) == nil) return BM_ERR_METAL;
     const size_t vol = (size_t)p->nx * p->ny * p->nz;
     const size_t cvol_bytes = vol * 8u;
     const size_t err_bytes = (size_t)p->n_iters * 12u;
@@ -5218,13 +5261,13 @@ static bm_status encode_cdi_core(
     uint32_t sx = log2_pow2_u32(p->nx) - 2u;
     uint32_t sy = log2_pow2_u32(p->ny) - 2u;
     uint32_t sz = log2_pow2_u32(p->nz) - 2u;
-    id<MTLBuffer> tw_x = ctx->cache->tw_buf[sx];
-    id<MTLBuffer> tw_y = ctx->cache->tw_buf[sy];
-    id<MTLBuffer> tw_z = ctx->cache->tw_buf[sz];
+    id<MTLBuffer> tw_x = xr_cache(ctx)->tw_buf[sx];
+    id<MTLBuffer> tw_y = xr_cache(ctx)->tw_buf[sy];
+    id<MTLBuffer> tw_z = xr_cache(ctx)->tw_buf[sz];
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = xr_cache(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> ba = (__bridge id<MTLBuffer>)amp.buf;
     id<MTLBuffer> bp = (__bridge id<MTLBuffer>)sup.buf;
@@ -5233,9 +5276,9 @@ static bm_status encode_cdi_core(
     id<MTLBuffer> ber = errors_out.buf ? (__bridge id<MTLBuffer>)errors_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(XrStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
-    encode_zero_f32(enc, ctx->cache, sc->_pv[PV_2], 1u);
-    encode_zero_f32(enc, ctx->cache, sc->_pv[PV_3], p->n_iters * 3u);
+    else encode_init_stat(enc, xr_cache(ctx), stat_b);
+    encode_zero_f32(enc, xr_cache(ctx), sc->_pv[PV_2], 1u);
+    encode_zero_f32(enc, xr_cache(ctx), sc->_pv[PV_3], p->n_iters * 3u);
 
     XrCdiP cp;
     memset(&cp, 0, sizeof cp);
@@ -5247,7 +5290,7 @@ static bm_status encode_cdi_core(
     if ((p->flags & BM_XRAY_CDI_FLAG_REAL_POS) != 0u) cp.mask |= 1u;
     if (errors_out.buf != NULL || want_stats) cp.mask |= 2u;
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_CDI_VAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_VAL]];
     [enc setBuffer:ba offset:amp.off atIndex:0u];
     [enc setBuffer:bp offset:sup.off atIndex:1u];
     [enc setBuffer:bri offset:rho_in.off atIndex:2u];
@@ -5268,7 +5311,7 @@ static bm_status encode_cdi_core(
         // 2-Pass 2D-XY SRAM-Fused CDI: ONLY 2 kernel dispatches & 2 DRAM passes per iter!
         const NSUInteger tg_xy_bytes = (NSUInteger)((size_t)p->nx * p->ny * 8u);
         const NSUInteger tg_xy_threads = (p->nx == 32u && p->ny == 32u) ? 128u : 256u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_CDI_XY_INIT]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_XY_INIT]];
         [enc setBuffer:bri offset:rho_in.off atIndex:0u];
         [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
         [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:2u];
@@ -5283,7 +5326,7 @@ static bm_status encode_cdi_core(
         for (uint32_t it = 0u; it < p->n_iters; it++) {
             cp.iter_idx = it;
             // Pass 1: Fused Forward FFT-Z + Modulus Projection + E_F + Inverse FFT-Z
-            [enc setComputePipelineState:ctx->cache->pso[KP_CDI_Z_PROJ_IFFTZ]];
+            [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_Z_PROJ_IFFTZ]];
             [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:0u];
             [enc setBuffer:ba offset:amp.off atIndex:1u];
             [enc setBuffer:tw_z offset:0u atIndex:2u];
@@ -5298,7 +5341,7 @@ static bm_status encode_cdi_core(
             uint32_t save_mask = cp.mask;
             if (it + 1u < p->n_iters) cp.mask |= 4u;
             else cp.mask &= ~4u;
-            [enc setComputePipelineState:ctx->cache->pso[KP_CDI_XY_UPD]];
+            [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_XY_UPD]];
             [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:0u];
             [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
             [enc setBuffer:bro offset:rho_out.off atIndex:2u];
@@ -5327,7 +5370,7 @@ static bm_status encode_cdi_core(
         const NSUInteger tg_y_bytes = (NSUInteger)(p->ny * s_str_y * 8u);
         const NSUInteger tg_y_threads = (p->ny == 32u && p->nx >= 32u) ? 128u : 256u;
 
-        [enc setComputePipelineState:ctx->cache->pso[KP_CDI_INIT_FFTX]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_INIT_FFTX]];
         [enc setBuffer:bri offset:rho_in.off atIndex:0u];
         [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
         [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:2u];
@@ -5341,7 +5384,7 @@ static bm_status encode_cdi_core(
         for (uint32_t it = 0u; it < p->n_iters; it++) {
             cp.iter_idx = it;
             cp.inv = 0u;
-            [enc setComputePipelineState:ctx->cache->pso[KP_CDI_FFT_Y]];
+            [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_FFT_Y]];
             [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:0u];
             [enc setBuffer:tw_y offset:0u atIndex:1u];
             [enc setBuffer:stat_b offset:0u atIndex:2u];
@@ -5350,7 +5393,7 @@ static bm_status encode_cdi_core(
             [enc dispatchThreadgroups:MTLSizeMake(nx_tiles_y, p->nz, 1u)
                 threadsPerThreadgroup:MTLSizeMake(tg_y_threads, 1u, 1u)];
 
-            [enc setComputePipelineState:ctx->cache->pso[KP_CDI_Z_PROJ_IFFTZ]];
+            [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_Z_PROJ_IFFTZ]];
             [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:0u];
             [enc setBuffer:ba offset:amp.off atIndex:1u];
             [enc setBuffer:tw_z offset:0u atIndex:2u];
@@ -5362,7 +5405,7 @@ static bm_status encode_cdi_core(
                 threadsPerThreadgroup:MTLSizeMake(tg_z_threads, 1u, 1u)];
 
             cp.inv = 1u;
-            [enc setComputePipelineState:ctx->cache->pso[KP_CDI_FFT_Y]];
+            [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_FFT_Y]];
             [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:0u];
             [enc setBuffer:tw_y offset:0u atIndex:1u];
             [enc setBuffer:stat_b offset:0u atIndex:2u];
@@ -5374,7 +5417,7 @@ static bm_status encode_cdi_core(
             uint32_t save_mask = cp.mask;
             if (it + 1u < p->n_iters) cp.mask |= 4u;
             else cp.mask &= ~4u;
-            [enc setComputePipelineState:ctx->cache->pso[KP_CDI_IFFTX_UPD]];
+            [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_IFFTX_UPD]];
             [enc setBuffer:sc->_pv[PV_1] offset:0u atIndex:0u];
             [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
             [enc setBuffer:bro offset:rho_out.off atIndex:2u];
@@ -5393,7 +5436,7 @@ static bm_status encode_cdi_core(
     if (errors_out.buf != NULL || want_stats) {
         XrCdiP ep = cp;
         ep.mask = errors_out.buf != NULL ? 2u : 0u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_CDI_FIN_ERR]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_CDI_FIN_ERR]];
         [enc setBuffer:sc->_pv[PV_3] offset:0u atIndex:0u];
         [enc setBuffer:sc->_pv[PV_2] offset:0u atIndex:1u];
         [enc setBuffer:ber offset:errors_out.buf ? errors_out.off : 0u atIndex:2u];
@@ -5404,12 +5447,12 @@ static bm_status encode_cdi_core(
     }
 
     if (want_stats) {
-        encode_reduce_stats_mode(enc, ctx->cache, bro, rho_out.off,
+        encode_reduce_stats_mode(enc, xr_cache(ctx), bro, rho_out.off,
                                  (uint32_t)vol, 2u, 0u, 1u, stat_b);
     }
     if (summary.buf != NULL) {
         XrSumP sum_p = {(uint32_t)vol, p->n_iters, 0u, 0u, 1u, 1u, (uint32_t)vol, 0u};
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sum_p);
+        encode_write_summary(enc, xr_cache(ctx), stat_b, summary, &sum_p);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5422,6 +5465,7 @@ static bm_status encode_bloch_range(
     const bm_xray_bloch_params *p, uint32_t b0, uint32_t b1, int want_stats,
     int host_init_stat)
 {
+    if (xr_cache(ctx) == nil) return BM_ERR_METAL;
     const uint32_t nb = b1 - b0;
     const uint32_t m = p->n_beams;
     const size_t u_bytes = (size_t)m * m * 8u;
@@ -5446,7 +5490,7 @@ static bm_status encode_bloch_range(
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = xr_cache(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> bsg = (__bridge id<MTLBuffer>)sg.buf;
     id<MTLBuffer> bu = (__bridge id<MTLBuffer>)umat.buf;
@@ -5456,9 +5500,9 @@ static bm_status encode_bloch_range(
     id<MTLBuffer> bga = gamma.buf ? (__bridge id<MTLBuffer>)gamma.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(XrStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, xr_cache(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_BLOCH_VAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_BLOCH_VAL]];
     [enc setBuffer:bsg offset:sg.off atIndex:0u];
     [enc setBuffer:bu offset:umat.off atIndex:1u];
     [enc setBuffer:bth offset:thick.off atIndex:2u];
@@ -5469,7 +5513,7 @@ static bm_status encode_bloch_range(
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (m <= 32u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_BLOCH_SG32]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_BLOCH_SG32]];
         [enc setBuffer:bsg offset:sg.off atIndex:0u];
         [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
         [enc setBuffer:bth offset:thick.off atIndex:2u];
@@ -5481,7 +5525,7 @@ static bm_status encode_bloch_range(
         [enc dispatchThreadgroups:MTLSizeMake(div_up(nb, 2u), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     } else if (m <= 49u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_BLOCH_TG49]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_BLOCH_TG49]];
         [enc setBuffer:bsg offset:sg.off atIndex:0u];
         [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
         [enc setBuffer:bth offset:thick.off atIndex:2u];
@@ -5493,7 +5537,7 @@ static bm_status encode_bloch_range(
         [enc dispatchThreadgroups:MTLSizeMake(nb, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
     } else {
-        [enc setComputePipelineState:ctx->cache->pso[KP_BLOCH_TG64]];
+        [enc setComputePipelineState:xr_cache(ctx)->pso[KP_BLOCH_TG64]];
         [enc setBuffer:bsg offset:sg.off atIndex:0u];
         [enc setBuffer:sc->_pv[PV_0] offset:0u atIndex:1u];
         [enc setBuffer:bth offset:thick.off atIndex:2u];
@@ -5509,18 +5553,18 @@ static bm_status encode_bloch_range(
 
     if (want_stats) {
         if (inten.buf != NULL) {
-            encode_reduce_stats(enc, ctx->cache, bin,
+            encode_reduce_stats(enc, xr_cache(ctx), bin,
                                 inten.off + (size_t)b0 * p->n_thick * m * 4u,
                                 nb * p->n_thick * m, 1u, 0u, stat_b);
         } else {
-            encode_reduce_stats_mode(enc, ctx->cache, bps,
+            encode_reduce_stats_mode(enc, xr_cache(ctx), bps,
                                      psi.off + (size_t)b0 * p->n_thick * m * 8u,
                                      nb * p->n_thick * m, 2u, 0u, 2u, stat_b);
         }
     }
     if (summary.buf != NULL) {
         XrSumP sum_p = {nb, m, 2u, 0u, nb * p->n_thick, 1u, nb * p->n_thick * m, 0u};
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sum_p);
+        encode_write_summary(enc, xr_cache(ctx), stat_b, summary, &sum_p);
     }
     [enc endEncoding];
     return BM_OK;
@@ -5533,6 +5577,7 @@ static bm_status encode_saxs_range(
     const bm_xray_saxs_params *p, uint32_t m0, uint32_t m1, int want_stats,
     int host_init_stat)
 {
+    if (xr_cache(ctx) == nil) return BM_ERR_METAL;
     const uint32_t nm = m1 - m0;
     XrSaxsP sp;
     memset(&sp, 0, sizeof sp);
@@ -5549,7 +5594,7 @@ static bm_status encode_saxs_range(
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    id<MTLBuffer> dummy = ctx->cache->dummy_buf;
+    id<MTLBuffer> dummy = xr_cache(ctx)->dummy_buf;
     id<MTLBuffer> stat_b = sc->_sh[SH_STAT];
     id<MTLBuffer> bq = (__bridge id<MTLBuffer>)q_in.buf;
     id<MTLBuffer> bmd = (__bridge id<MTLBuffer>)models.buf;
@@ -5559,9 +5604,9 @@ static bm_status encode_saxs_range(
     id<MTLBuffer> bmo = met_out.buf ? (__bridge id<MTLBuffer>)met_out.buf : dummy;
 
     if (host_init_stat) memset(stat_b.contents, 0, sizeof(XrStatHost));
-    else encode_init_stat(enc, ctx->cache, stat_b);
+    else encode_init_stat(enc, xr_cache(ctx), stat_b);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_SAXS_VAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_SAXS_VAL]];
     [enc setBuffer:bq offset:q_in.off atIndex:0u];
     [enc setBuffer:bmd offset:models.off atIndex:1u];
     [enc setBuffer:bie offset:i_exp.buf ? i_exp.off : 0u atIndex:2u];
@@ -5571,7 +5616,7 @@ static bm_status encode_saxs_range(
     [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_SAXS_EVAL]];
+    [enc setComputePipelineState:xr_cache(ctx)->pso[KP_SAXS_EVAL]];
     [enc setBuffer:bq offset:q_in.off atIndex:0u];
     [enc setBuffer:bmd offset:models.off atIndex:1u];
     [enc setBuffer:bie offset:i_exp.buf ? i_exp.off : 0u atIndex:2u];
@@ -5584,13 +5629,13 @@ static bm_status encode_saxs_range(
         threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
     if (want_stats) {
-        encode_reduce_stats(enc, ctx->cache, biq,
+        encode_reduce_stats(enc, xr_cache(ctx), biq,
                             iq_out.off + (size_t)m0 * p->n_q * 4u,
                             nm * p->n_q, 1u, 0u, stat_b);
     }
     if (summary.buf != NULL) {
         XrSumP sum_p = {nm, p->n_q, 3u, 0u, nm * p->n_q, nm, nm * p->n_q, 0u};
-        encode_write_summary(enc, ctx->cache, stat_b, summary, &sum_p);
+        encode_write_summary(enc, xr_cache(ctx), stat_b, summary, &sum_p);
     }
     [enc endEncoding];
     return BM_OK;

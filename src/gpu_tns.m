@@ -6819,6 +6819,32 @@ struct bm_gpu_tns {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_tns_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static tns_gpu_cache *lazy_cache_build(bm_gpu_tns *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    tns_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_tns_build_lock);
+    if (c->cache == NULL) {
+        tns_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    tns_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_tns_build_lock);
+    return out;
+}
+
+static tns_gpu_cache *lazy_cache_get(const bm_gpu_tns *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_tns *)ctx_in, NULL, 0u);
+}
+
 bm_status bm_gpu_tns_create(void *device, void *queue, bm_tns_mode mode,
                             bm_gpu_tns **out, char *message,
                             size_t message_size)
@@ -6847,8 +6873,6 @@ bm_status bm_gpu_tns_create(void *device, void *queue, bm_tns_mode mode,
             set_msg(message, message_size, "Metal refused command queue");
             return BM_ERR_METAL;
         }
-        tns_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmTnsScratch *sc = [[BmTnsScratch alloc] init];
@@ -6871,10 +6895,18 @@ bm_status bm_gpu_tns_create(void *device, void *queue, bm_tns_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_scratch = sc;
         ctx->encode_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TNS_CPU && mode != BM_TNS_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_tns_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -7264,7 +7296,8 @@ static bm_status encode_expect_impl(
     size_t loc_off, id<MTLBuffer> corr_out, size_t corr_off,
     id<MTLBuffer> sum_buf, size_t sum_off, int want_stats)
 {
-    tns_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    tns_gpu_cache *c = lazy_cache_get(ctx);
     const int cpx = (desc->flags & BM_TNS_FLAG_COMPLEX) != 0u;
     const size_t el = cpx ? 2u : 1u;
     const size_t c2 = (size_t)desc->chi * desc->chi;
@@ -7437,7 +7470,8 @@ static bm_status encode_canon_impl(
     id<MTLBuffer> norm_out, size_t norm_off, id<MTLBuffer> sum_buf,
     size_t sum_off, int want_stats)
 {
-    tns_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    tns_gpu_cache *c = lazy_cache_get(ctx);
     if (check_pso_tg(c->pso[PSO_CANON], TNS_TG) != BM_OK ||
         check_pso_tg(c->pso[PSO_SUM_P1], TNS_RED_TG) != BM_OK) {
         return BM_ERR_UNSUPPORTED;
@@ -7503,7 +7537,8 @@ static bm_status encode_mpo_apply_impl(
     size_t psi_out_off, id<MTLBuffer> disc_out, size_t disc_off,
     id<MTLBuffer> sum_buf, size_t sum_off, int want_stats)
 {
-    tns_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    tns_gpu_cache *c = lazy_cache_get(ctx);
     if (check_pso_tg(c->pso[PSO_MPO_APPLY], TNS_TG) != BM_OK ||
         check_pso_tg(c->pso[PSO_SUM_P1], TNS_RED_TG) != BM_OK) {
         return BM_ERR_UNSUPPORTED;
@@ -7579,7 +7614,8 @@ static bm_status encode_tebd_impl(
     size_t disc_off, id<MTLBuffer> ent_out, size_t ent_off,
     id<MTLBuffer> sum_buf, size_t sum_off, int want_stats)
 {
-    tns_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    tns_gpu_cache *c = lazy_cache_get(ctx);
     const int cpx = (desc->flags & BM_TNS_FLAG_COMPLEX) != 0u;
     if (check_pso_tg(c->pso[cpx ? PSO_TEBD_CPX : PSO_TEBD_REAL], TNS_TG) != BM_OK ||
         check_pso_tg(c->pso[PSO_SUM_P1], TNS_RED_TG) != BM_OK) {
@@ -7725,7 +7761,8 @@ static bm_status encode_heff_impl(
     id<MTLBuffer> th_out, size_t th_out_off, id<MTLBuffer> sum_buf,
     size_t sum_off, int want_stats)
 {
-    tns_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    tns_gpu_cache *c = lazy_cache_get(ctx);
     if (check_pso_tg(c->pso[PSO_HEFF_F32], TNS_TG) != BM_OK ||
         check_pso_tg(c->pso[PSO_HEFF_S1], TNS_HEFF_TG) != BM_OK ||
         check_pso_tg(c->pso[PSO_HEFF_S2], TNS_TG) != BM_OK ||
@@ -7908,7 +7945,8 @@ static bm_status encode_dmrg_impl(
     id<MTLBuffer> sw_e_out, size_t sw_e_off, id<MTLBuffer> ent_out,
     size_t ent_off, id<MTLBuffer> sum_buf, size_t sum_off, int want_stats)
 {
-    tns_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    tns_gpu_cache *c = lazy_cache_get(ctx);
     if (check_pso_tg(c->pso[PSO_DMRG], TNS_TG) != BM_OK ||
         check_pso_tg(c->pso[PSO_SUM_P1], TNS_RED_TG) != BM_OK) {
         return BM_ERR_UNSUPPORTED;
