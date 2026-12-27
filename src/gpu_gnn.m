@@ -59,6 +59,26 @@ bm_cpu_gnn_sddmm_edges(const bm_gnn_graph *g, const float *q, const float *k,
 #define GNN_HETERO_MIN_FRAC 0.05
 #define GNN_HETERO_MAX_FRAC 0.97
 #define GNN_AUTO_GPU_MIN_WORK (1ull << 18)
+// SpMM's AUTO cut is on element-work (degree sum x feature width), not on the
+// graph size: the CPU engine wins every shape below 50M elements by 2-7x and
+// the GPU only pays for its dispatch above 60M. Four shapes clear a lower bar
+// on their own: a graph whose widest row alone is 4M elements (the CPU
+// serialises on it), one with 16 or more edges in some row (irregular gather
+// costs the CPU its row locality, which is most of its margin), a million
+// rows, and 64k+ rows of four features or fewer across a low-degree graph,
+// where the CPU has no wide row to vectorise but the GPU still has plenty of
+// independent rows. Every term is placed so the CPU is only picked where it
+// leads the GPU by 1.5x or more, so a loaded CPU (its pool wake costs 100-300
+// us against 5 us idle) cannot turn the pick into a loss.
+#define GNN_AUTO_SPMM_MIN_WORK (60ull << 20)
+#define GNN_AUTO_SPMM_SKEW_WORK (50ull << 20)
+#define GNN_AUTO_SPMM_SKEW_DEG 16u
+#define GNN_AUTO_SPMM_HUB_WORK (4ull << 20)
+#define GNN_AUTO_SPMM_ROW_MIN_WORK (2ull << 20)
+#define GNN_AUTO_SPMM_MIN_ROWS 1000000u
+#define GNN_AUTO_SPMM_NARROW_FEAT 4u
+#define GNN_AUTO_SPMM_NARROW_ROWS 65536u
+#define GNN_AUTO_SPMM_NARROW_DEG 8u
 #define GNN_SPLIT_SEARCH 4096u
 #define GNN_BWD_TGS 160u
 #define GNN_SD_CHUNK 32u
@@ -4150,8 +4170,20 @@ bm_status bm_gpu_gnn_spmm_f32(bm_gpu_gnn *ctx, const bm_gnn_graph *g,
         if (st != BM_OK) return st;
         id<MTLBuffer> bufs[3] = {x, w, y};
         bm_gnn_mode eff;
+        const uint64_t ework = ((uint64_t)g->n_edges + g->n_dst) * p->feat;
+        const uint64_t hwork = (uint64_t)g->max_degree * p->feat;
+        const int gpu_pays =
+            ework >= GNN_AUTO_SPMM_MIN_WORK ||
+            hwork >= GNN_AUTO_SPMM_HUB_WORK ||
+            (ework >= GNN_AUTO_SPMM_SKEW_WORK &&
+             g->max_degree >= GNN_AUTO_SPMM_SKEW_DEG) ||
+            (g->n_dst >= GNN_AUTO_SPMM_MIN_ROWS &&
+             ework >= GNN_AUTO_SPMM_ROW_MIN_WORK) ||
+            (p->feat <= GNN_AUTO_SPMM_NARROW_FEAT &&
+             g->n_dst >= GNN_AUTO_SPMM_NARROW_ROWS &&
+             g->max_degree <= GNN_AUTO_SPMM_NARROW_DEG);
         st = pick_mode(ctx, g, bufs, 3,
-                       ((uint64_t)g->n_edges + g->n_dst) * p->feat, &eff);
+                       gpu_pays ? GNN_AUTO_GPU_MIN_WORK : 0ull, &eff);
         if (st != BM_OK) return st;
         if (eff == BM_GNN_CPU) {
             st = bm_cpu_gnn_spmm_f32(g, fptr(x), fptr(w), fptr_w(y), p);
