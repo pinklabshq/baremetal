@@ -65,10 +65,11 @@ int cmd_mem(int argc, char **argv)
 
 static void bandwidth_usage(FILE *out)
 {
+    bm_run_policy policy = bm_run_policy_default();
     fprintf(out,
             "usage: bm mem bandwidth [--target cpu|gpu|all] "
             "[--max-size <bytes>]\n"
-            "                        [--json-out <file>]\n\n"
+            "                        [--reps <n>] [--json-out <file>]\n\n"
             "%s.\n\n"
             "Sweeps the size of each of three arrays from 1 MiB to 512 MiB\n"
             "in powers of two. The CPU runs doubles at 1 thread up to one per\n"
@@ -85,12 +86,19 @@ static void bandwidth_usage(FILE *out)
             "                     1MiB (512MiB); the three arrays, and on the\n"
             "                     GPU a staging copy, must fit in the GPU's\n"
             "                     recommended working set\n"
+            "  --reps <n>         exactly n samples per run, 1 to 100000,\n"
+            "                     after %" PRIu32 " warmup iterations "
+            "(default: at\n"
+            "                     least %" PRIu32 " samples and %" PRIu64
+            " ms of them,\n"
+            "                     at most %" PRIu32 ")\n"
             "  --json-out <file>  also write a results document to <file>\n\n"
             "Prints one line per operation, target and size. Exits 0, 1 when\n"
             "a run failed its check or a median at %" PRIu64 " MiB or more\n"
             "exceeds %.0f GB/s, or 2 for a usage error.\n",
-            bandwidth_summary, (uint64_t)(BM_STREAM_DRAM_BYTES >> 20),
-            BM_STREAM_CEILING_GBS);
+            bandwidth_summary, policy.warmup, policy.min_samples,
+            policy.min_duration_ns / 1000000, policy.max_samples,
+            (uint64_t)(BM_STREAM_DRAM_BYTES >> 20), BM_STREAM_CEILING_GBS);
 }
 
 // Parses a count of bytes with an optional binary suffix. Returns 0 for text
@@ -121,6 +129,25 @@ static int parse_size(const char *text, uint64_t *out)
         }
     }
     return 0;
+}
+
+// Parses a sample count from 1 to 100000 into a policy that takes exactly that
+// many samples, whatever time they cover.
+static int parse_reps(const char *text, bm_run_policy *policy)
+{
+    if (text[0] < '1' || text[0] > '9') {
+        return 0;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long reps = strtoul(text, &end, 10);
+    if (*end != '\0' || errno != 0 || reps > 100000) {
+        return 0;
+    }
+    policy->min_samples = (uint32_t)reps;
+    policy->max_samples = (uint32_t)reps;
+    policy->min_duration_ns = 0;
+    return 1;
 }
 
 static const char *param(const bm_result *result, const char *key)
@@ -235,6 +262,8 @@ static int cmd_bandwidth(int argc, char **argv)
         } else if (strcmp(option, "--max-size") == 0) {
             ok = ok && parse_size(value, &options.max_array_bytes) &&
                  options.max_array_bytes >= options.min_array_bytes;
+        } else if (strcmp(option, "--reps") == 0) {
+            ok = ok && parse_reps(value, &options.policy);
         } else if (strcmp(option, "--json-out") == 0) {
             json_path = value;
         } else {
