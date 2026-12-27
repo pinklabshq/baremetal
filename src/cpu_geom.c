@@ -667,21 +667,468 @@ static void radix_prefix_sum_hists(uint32_t *hists, uint32_t n_parts)
     }
 }
 
-static inline int karras_delta(const uint32_t *codes, int n, int i, int j)
+// ---------------------------------------------------------------------------
+// Refinement of quantised Morton runs
+//
+// A maximal run of equal 30-bit Morton codes is ordered by primitive index, so
+// its members interleave in space while every node inside the run carries an
+// AABB covering the whole run: an exact traversal cannot prune there and the
+// query costs one distance test per point of the run. Long runs are therefore
+// re-keyed by a second 30-bit Morton code over the run's own bounding box,
+// which keeps the sorted order monotone (the run stays contiguous) and
+// restores spatial splits inside it. Short runs are left alone: a run of k
+// points costs at most k extra tests per query, which the batched leaves
+// already absorb, and re-keying it would cost a full pass over the run.
+// ---------------------------------------------------------------------------
+#define GEOM_REFINE_MIN_RUN 32u
+#define GEOM_REFINE_PAR_MIN 8192u
+#define GEOM_REFINED_FLAG 0x80000000u
+
+static inline void geom_prim_center(bm_geom_prim_kind kind, uint32_t vstride,
+                                    uint32_t n_verts, const void *geom_data,
+                                    const uint32_t *indices, uint32_t idx,
+                                    float c[3])
+{
+    if (geom_is_tri_kind(kind)) {
+        float v0[3], v1[3], v2[3];
+        (void)load_prim_tri(kind, vstride, n_verts, geom_data, indices, idx,
+                            v0, v1, v2);
+        for (int a = 0; a < 3; a++) {
+            /* bounds are validated before the build, so the load cannot fail */
+            const float lo = fminf(v0[a], fminf(v1[a], v2[a]));
+            const float hi = fmaxf(v0[a], fmaxf(v1[a], v2[a]));
+            c[a] = 0.5f * (lo + hi);
+        }
+    } else {
+        load_prim_point(kind, geom_data, idx, c);
+    }
+}
+
+typedef struct refine_job {
+    bm_geom_prim_kind kind;
+    const void *geom_data;
+    const uint32_t *indices;
+    uint32_t n_verts;
+    uint32_t vstride;
+    uint32_t min_run;
+    uint32_t n_parts;
+    uint32_t *codes;
+    uint32_t *fine;
+    uint32_t *order;
+    uint32_t *gk;
+    uint32_t *gv;
+    uint32_t *tk;
+    uint32_t *tv;
+    uint32_t *hists;
+} refine_job;
+
+// Combines per-part boxes of a run and derives the fine digit scale. Returns
+// the number of axes that can separate (-1 when a box is not finite).
+static int refine_digit_scale(const float bmin[][3], const float bmax[][3],
+                              uint32_t n_box, float cmin[3], float cmax[3],
+                              float scale[3])
+{
+    for (int a = 0; a < 3; a++) {
+        float lo = FLT_MAX;
+        float hi = -FLT_MAX;
+        for (uint32_t p = 0u; p < n_box; p++) {
+            if (bmin[p][a] < lo) {
+                lo = bmin[p][a];
+            }
+            if (bmax[p][a] > hi) {
+                hi = bmax[p][a];
+            }
+        }
+        cmin[a] = lo;
+        cmax[a] = hi;
+    }
+    int separable = 0;
+    for (int a = 0; a < 3; a++) {
+        const float ext = cmax[a] - cmin[a];
+        if (!isfinite(ext)) {
+            return -1;
+        }
+        if (ext > 0.0f) {
+            scale[a] = 1023.0f / ext;
+            separable++;
+        } else {
+            scale[a] = 0.0f;
+        }
+    }
+    return separable;
+}
+
+// Re-keys the run [s, s + m) by its own tight bounds. Returns 1 when the run
+// was re-keyed; 0 when the run is a single location and nothing can separate
+// it. An axis with zero extent inside the run contributes a constant digit and
+// is still re-keyed on the remaining axes.
+static int refine_run(refine_job *j, uint32_t s, uint32_t m)
+{
+    float cmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+    float cmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (uint32_t k = 0u; k < m; k++) {
+        float c[3];
+        geom_prim_center(j->kind, j->vstride, j->n_verts, j->geom_data,
+                         j->indices, j->order[s + k], c);
+        for (int a = 0; a < 3; a++) {
+            if (c[a] < cmin[a]) {
+                cmin[a] = c[a];
+            }
+            if (c[a] > cmax[a]) {
+                cmax[a] = c[a];
+            }
+        }
+    }
+    float scale[3];
+    const int separable = refine_digit_scale(&cmin, &cmax, 1u, cmin, cmax, scale);
+    if (separable <= 0) {
+        return 0;
+    }
+
+    for (uint32_t k = 0u; k < m; k++) {
+        float c[3];
+        geom_prim_center(j->kind, j->vstride, j->n_verts, j->geom_data,
+                         j->indices, j->order[s + k], c);
+        j->gk[k] = geom_morton30(c[0], c[1], c[2], cmin, scale);
+        j->gv[k] = j->order[s + k];
+    }
+
+    // Three stable 10-bit LSD passes: equal fine codes keep index order, so the
+    // re-keyed run stays deterministic.
+    uint32_t *pk = j->gk;
+    uint32_t *pv = j->gv;
+    uint32_t *tk = j->tk;
+    uint32_t *tv = j->tv;
+    for (uint32_t sh = 0u; sh < 30u; sh += GEOM_RADIX_BITS) {
+        memset(j->hists, 0, GEOM_RADIX_BINS * sizeof(uint32_t));
+        for (uint32_t k = 0u; k < m; k++) {
+            j->hists[(pk[k] >> sh) & GEOM_RADIX_MASK]++;
+        }
+        uint32_t total = 0u;
+        for (uint32_t b = 0u; b < GEOM_RADIX_BINS; b++) {
+            const uint32_t c = j->hists[b];
+            j->hists[b] = total;
+            total += c;
+        }
+        for (uint32_t k = 0u; k < m; k++) {
+            const uint32_t b = (pk[k] >> sh) & GEOM_RADIX_MASK;
+            const uint32_t dst = j->hists[b]++;
+            tk[dst] = pk[k];
+            tv[dst] = pv[k];
+        }
+        uint32_t *swap_k = pk;
+        pk = tk;
+        tk = swap_k;
+        uint32_t *swap_v = pv;
+        pv = tv;
+        tv = swap_v;
+    }
+
+    for (uint32_t k = 0u; k < m; k++) {
+        j->order[s + k] = pv[k];
+        j->fine[s + k] = pk[k];
+        j->codes[s + k] |= GEOM_REFINED_FLAG;
+    }
+    return 1;
+}
+
+// A long run is re-keyed across the pool: its bounding box, its gather pass, the
+// three radix passes and the write-back are all element-parallel over the run,
+// and every stage produces the same values as the sequential path (min/max are
+// exact, the LSD passes stay stable), so the tree does not depend on the split.
+typedef struct refine_par_ctx {
+    refine_job *rj;
+    uint32_t s;
+    uint32_t m;
+    uint32_t n_parts;
+    uint32_t *pk;
+    uint32_t *pv;
+    float cmin[3];
+    float scale[3];
+    float bmin[BM_GEOM_MAX_THREADS][3];
+    float bmax[BM_GEOM_MAX_THREADS][3];
+} refine_par_ctx;
+
+static inline void refine_part_range(uint32_t part, uint32_t n_parts, uint32_t m,
+                                     uint32_t *lo, uint32_t *hi)
+{
+    *lo = (uint32_t)(((uint64_t)part * m) / n_parts);
+    *hi = (uint32_t)(((uint64_t)(part + 1u) * m) / n_parts);
+}
+
+static void refine_bbox_worker(void *vctx, uint32_t part)
+{
+    refine_par_ctx *c = (refine_par_ctx *)vctx;
+    refine_job *j = c->rj;
+    uint32_t lo = 0u, hi = 0u;
+    refine_part_range(part, c->n_parts, c->m, &lo, &hi);
+    float mn[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+    float mx[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (uint32_t k = lo; k < hi; k++) {
+        float p[3];
+        geom_prim_center(j->kind, j->vstride, j->n_verts, j->geom_data,
+                         j->indices, j->order[c->s + k], p);
+        for (int a = 0; a < 3; a++) {
+            if (p[a] < mn[a]) {
+                mn[a] = p[a];
+            }
+            if (p[a] > mx[a]) {
+                mx[a] = p[a];
+            }
+        }
+    }
+    for (int a = 0; a < 3; a++) {
+        c->bmin[part][a] = mn[a];
+        c->bmax[part][a] = mx[a];
+    }
+}
+
+static void refine_gather_worker(void *vctx, uint32_t part)
+{
+    refine_par_ctx *c = (refine_par_ctx *)vctx;
+    refine_job *j = c->rj;
+    uint32_t lo = 0u, hi = 0u;
+    refine_part_range(part, c->n_parts, c->m, &lo, &hi);
+    for (uint32_t k = lo; k < hi; k++) {
+        float p[3];
+        const uint32_t orig = j->order[c->s + k];
+        geom_prim_center(j->kind, j->vstride, j->n_verts, j->geom_data,
+                         j->indices, orig, p);
+        j->gk[k] = geom_morton30(p[0], p[1], p[2], c->cmin, c->scale);
+        j->gv[k] = orig;
+    }
+}
+
+static void refine_writeback_worker(void *vctx, uint32_t part)
+{
+    refine_par_ctx *c = (refine_par_ctx *)vctx;
+    refine_job *j = c->rj;
+    uint32_t lo = 0u, hi = 0u;
+    refine_part_range(part, c->n_parts, c->m, &lo, &hi);
+    for (uint32_t k = lo; k < hi; k++) {
+        j->order[c->s + k] = c->pv[k];
+        j->fine[c->s + k] = c->pk[k];
+        j->codes[c->s + k] |= GEOM_REFINED_FLAG;
+    }
+}
+
+static int refine_run_par(refine_job *j, uint32_t s, uint32_t m)
+{
+    refine_par_ctx c = {.rj = j, .s = s, .m = m, .n_parts = j->n_parts};
+    bm_sme_pool_run(refine_bbox_worker, &c, c.n_parts);
+    float cmax[3];
+    float scale[3];
+    const int separable =
+        refine_digit_scale(c.bmin, c.bmax, c.n_parts, c.cmin, cmax, scale);
+    if (separable <= 0) {
+        return 0;
+    }
+    for (int a = 0; a < 3; a++) {
+        c.scale[a] = scale[a];
+    }
+    bm_sme_pool_run(refine_gather_worker, &c, c.n_parts);
+
+    uint32_t *pk = j->gk;
+    uint32_t *pv = j->gv;
+    uint32_t *tk = j->tk;
+    uint32_t *tv = j->tv;
+    radix_job rj = {
+        .n = m,
+        .n_parts = c.n_parts,
+        .shift = 0u,
+        .in_k = pk,
+        .in_v = pv,
+        .out_k = tk,
+        .out_v = tv,
+        .hists = j->hists,
+    };
+    for (uint32_t sh = 0u; sh < 30u; sh += GEOM_RADIX_BITS) {
+        rj.shift = sh;
+        rj.in_k = pk;
+        rj.in_v = pv;
+        rj.out_k = tk;
+        rj.out_v = tv;
+        bm_sme_pool_run(radix_hist_worker, &rj, c.n_parts);
+        radix_prefix_sum_hists(j->hists, c.n_parts);
+        bm_sme_pool_run(radix_scatter_worker, &rj, c.n_parts);
+        uint32_t *swap_k = pk;
+        pk = tk;
+        tk = swap_k;
+        uint32_t *swap_v = pv;
+        pv = tv;
+        tv = swap_v;
+    }
+    c.pk = pk;
+    c.pv = pv;
+    bm_sme_pool_run(refine_writeback_worker, &c, c.n_parts);
+    return 1;
+}
+
+typedef void (*geom_run_hit)(void *ctx, uint32_t start, uint32_t len);
+
+// A run is worth re-keying once it is long enough to dominate a query. Runs
+// shorter than 1/128 of the cloud cost at most that many distance tests, which
+// the leaf batches already absorb, while re-keying them would cost a pass over
+// the whole run.
+static inline uint32_t geom_refine_min_run(uint32_t n)
+{
+    const uint32_t scaled = n / 128u;
+    return scaled > GEOM_REFINE_MIN_RUN ? scaled : GEOM_REFINE_MIN_RUN;
+}
+
+// True when some maximal run of equal codes is at least `len` long. Equal codes
+// are sorted, so this is exactly "codes[i] == codes[i + len - 1] for some i",
+// which vectorises without any run bookkeeping.
+static int geom_has_long_run(const uint32_t *codes, uint32_t n, uint32_t len)
+{
+    if (len < 2u || n < len) {
+        return 0;
+    }
+    const uint32_t sh = len - 1u;
+    const uint32_t last = n - len;
+    uint32_t i = 0u;
+    for (; i + 4u <= last + 1u; i += 4u) {
+        const uint32x4_t a = vld1q_u32(codes + i);
+        const uint32x4_t b = vld1q_u32(codes + i + sh);
+        if (vmaxvq_u32(vceqq_u32(a, b)) != 0u) {
+            return 1;
+        }
+    }
+    for (; i <= last; i++) {
+        if (codes[i] == codes[i + sh]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Walks the maximal runs of equal codes and returns the longest one. This is
+// only reached when geom_has_long_run() has already found a run worth
+// re-keying, so it stays a plain sequential pass.
+static uint32_t geom_walk_runs(const uint32_t *codes, uint32_t n,
+                               geom_run_hit hit, void *ctx)
+{
+    uint32_t max_run = 0u;
+    uint32_t s = 0u;
+    for (uint32_t i = 1u; i <= n; i++) {
+        if (i == n || codes[i] != codes[s]) {
+            const uint32_t len = i - s;
+            if (len > max_run) {
+                max_run = len;
+            }
+            if (hit != NULL) {
+                hit(ctx, s, len);
+            }
+            s = i;
+        }
+    }
+    return max_run;
+}
+
+static void refine_run_hit(void *ctx, uint32_t start, uint32_t len)
+{
+    refine_job *rj = (refine_job *)ctx;
+    if (len < rj->min_run) {
+        return;
+    }
+    if (len >= GEOM_REFINE_PAR_MIN && rj->n_parts > 1u) {
+        (void)refine_run_par(rj, start, len);
+    } else {
+        (void)refine_run(rj, start, len);
+    }
+}
+
+static void geom_refine_runs(const bm_geom_bvh_desc *desc, const void *geom_data,
+                             const uint32_t *indices, uint32_t n_verts,
+                             uint32_t vstride, uint32_t n, uint32_t *codes,
+                             uint32_t *fine, uint32_t *order,
+                             const float scene_scale[3], uint32_t n_parts)
+{
+    if (!(scene_scale[0] > 0.0f) && !(scene_scale[1] > 0.0f) &&
+        !(scene_scale[2] > 0.0f)) {
+        // Every primitive is at one point: no code can separate them.
+        return;
+    }
+    const uint32_t min_run = geom_refine_min_run(n);
+    if (!geom_has_long_run(codes, n, min_run)) {
+        return;
+    }
+    const uint32_t max_run = geom_walk_runs(codes, n, NULL, NULL);
+    if (max_run < min_run) {
+        return;
+    }
+
+    const size_t buf_bytes = (size_t)max_run * sizeof(uint32_t);
+    uint32_t *gk = (uint32_t *)geom_aligned_alloc(buf_bytes);
+    uint32_t *gv = (uint32_t *)geom_aligned_alloc(buf_bytes);
+    uint32_t *tk = (uint32_t *)geom_aligned_alloc(buf_bytes);
+    uint32_t *tv = (uint32_t *)geom_aligned_alloc(buf_bytes);
+    uint32_t *hists = (uint32_t *)geom_aligned_alloc(
+        (size_t)GEOM_RADIX_BINS * n_parts * sizeof(uint32_t));
+    if (gk == NULL || gv == NULL || tk == NULL || tv == NULL ||
+        hists == NULL) {
+        // Refinement only ever helps the query: fall back to the plain
+        // index-ordered runs rather than failing the build.
+        free(gk);
+        free(gv);
+        free(tk);
+        free(tv);
+        free(hists);
+        return;
+    }
+
+    refine_job rj = {
+        .kind = desc->kind,
+        .geom_data = geom_data,
+        .indices = indices,
+        .n_verts = n_verts,
+        .vstride = vstride,
+        .codes = codes,
+        .fine = fine,
+        .order = order,
+        .gk = gk,
+        .gv = gv,
+        .tk = tk,
+        .tv = tv,
+        .hists = hists,
+    };
+    rj.min_run = min_run;
+    rj.n_parts = n_parts;
+    (void)geom_walk_runs(codes, n, refine_run_hit, &rj);
+
+    free(gk);
+    free(gv);
+    free(tk);
+    free(tv);
+    free(hists);
+}
+
+static inline int karras_delta(const uint32_t *codes, const uint32_t *fine,
+                               int n, int i, int j)
 {
     if (j < 0 || j >= n) {
         return -1;
     }
     const uint32_t ki = codes[i];
     const uint32_t kj = codes[j];
-    if (ki == kj) {
-        return 32 + __builtin_clz((uint32_t)i ^ (uint32_t)j);
+    const uint32_t ci = ki & ~GEOM_REFINED_FLAG;
+    const uint32_t cj = kj & ~GEOM_REFINED_FLAG;
+    if (ci != cj) {
+        return __builtin_clz(ci ^ cj);
     }
-    return __builtin_clz(ki ^ kj);
+    if ((ki & GEOM_REFINED_FLAG) != 0u) {
+        const uint32_t fi = fine[i];
+        const uint32_t fj = fine[j];
+        if (fi != fj) {
+            return 32 + __builtin_clz(fi ^ fj);
+        }
+    }
+    return 64 + __builtin_clz((uint32_t)i ^ (uint32_t)j);
 }
 
 typedef struct karras_job {
     const uint32_t *codes;
+    const uint32_t *fine;
     uint32_t n_prims;
     uint32_t leaf_size;
     uint32_t n_parts;
@@ -697,6 +1144,7 @@ static void karras_topo_worker(void *vctx, uint32_t part)
     const uint32_t hi =
         (uint32_t)(((uint64_t)(part + 1u) * n_nodes) / jb->n_parts);
     const uint32_t *codes = jb->codes;
+    const uint32_t *fine = jb->fine;
     const int n = (int)jb->n_prims;
     const uint32_t lsz = jb->leaf_size;
     cpu_bvh_node64 *nodes = jb->nodes;
@@ -704,28 +1152,28 @@ static void karras_topo_worker(void *vctx, uint32_t part)
 
     for (uint32_t ui = lo; ui < hi; ui++) {
         const int i = (int)ui;
-        const int d = (karras_delta(codes, n, i, i + 1) -
-                       karras_delta(codes, n, i, i - 1)) >= 0
+        const int d = (karras_delta(codes, fine, n, i, i + 1) -
+                       karras_delta(codes, fine, n, i, i - 1)) >= 0
                           ? 1
                           : -1;
-        const int d_min = karras_delta(codes, n, i, i - d);
+        const int d_min = karras_delta(codes, fine, n, i, i - d);
         int l_max = 2;
-        while (karras_delta(codes, n, i, i + l_max * d) > d_min) {
+        while (karras_delta(codes, fine, n, i, i + l_max * d) > d_min) {
             l_max <<= 1;
         }
         int l = 0;
         for (int t = l_max >> 1; t >= 1; t >>= 1) {
-            if (karras_delta(codes, n, i, i + (l + t) * d) > d_min) {
+            if (karras_delta(codes, fine, n, i, i + (l + t) * d) > d_min) {
                 l += t;
             }
         }
         const int j = i + l * d;
-        const int d_node = karras_delta(codes, n, i, j);
+        const int d_node = karras_delta(codes, fine, n, i, j);
         int s_lo = 0;
         int s_hi = l;
         while (s_hi - s_lo > 1) {
             const int mid = s_lo + ((s_hi - s_lo) >> 1);
-            if (karras_delta(codes, n, i, i + mid * d) > d_node) {
+            if (karras_delta(codes, fine, n, i, i + mid * d) > d_node) {
                 s_lo = mid;
             } else {
                 s_hi = mid;
@@ -1121,8 +1569,12 @@ bm_status bm_cpu_geom_bvh_create(const bm_geom_bvh_desc *desc,
             radix_scatter_worker(&rj, 0u);
         }
 
+        geom_refine_runs(desc, geom_data, indices, desc->n_vertices, vstride, n,
+                         k1, v0, v1, scale, n_parts);
+
         karras_job kj = {
             .codes = k1,
+            .fine = v0,
             .n_prims = n,
             .leaf_size = lsz,
             .n_parts = n_parts,

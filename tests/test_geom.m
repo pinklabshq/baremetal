@@ -616,7 +616,77 @@ static void test_cpu_points_and_icp(void)
         free(cnt4);
     }
 
-    // 2. Known rigid (R, t) ICP recovery with large offset + outlier rejection.
+    // 2. Degenerate point clouds: a 2e-4 blob (every interior 30-bit Morton
+    //    code is equal, so the 1-NN tree has to re-key the run) plus outliers,
+    //    and a cloud where every point is identical. Results must stay exact.
+    {
+        const uint32_t m = 4200u, n_blob = 4000u, qn = 256u;
+        float *pts = (float *)malloc((size_t)m * 3u * sizeof(float));
+        float *qs = (float *)malloc((size_t)qn * 3u * sizeof(float));
+        uint32_t *idx = (uint32_t *)malloc((size_t)qn * sizeof(uint32_t));
+        float *d2 = (float *)malloc((size_t)qn * sizeof(float));
+        uint64_t s = 9001ull;
+        for (uint32_t i = 0u; i < m; i++) {
+            if (i < n_blob) {
+                pts[3u * i + 0u] = 0.5f + rng_f(&s, 0.0f, 2e-4f);
+                pts[3u * i + 1u] = 0.5f + rng_f(&s, 0.0f, 2e-4f);
+                pts[3u * i + 2u] = 0.5f + rng_f(&s, 0.0f, 2e-4f);
+            } else {
+                pts[3u * i + 0u] = rng_f(&s, 0.0f, 1.0f);
+                pts[3u * i + 1u] = rng_f(&s, 0.0f, 1.0f);
+                pts[3u * i + 2u] = rng_f(&s, 0.0f, 1.0f);
+            }
+        }
+        for (uint32_t q = 0u; q < qn; q++) {
+            const uint32_t k = (q * 7919u) % n_blob;
+            qs[3u * q + 0u] = pts[3u * k + 0u];
+            qs[3u * q + 1u] = pts[3u * k + 1u];
+            qs[3u * q + 2u] = pts[3u * k + 2u];
+        }
+        bm_geom_bvh_desc bd = {.kind = BM_GEOM_PRIM_POINTS_F3, .n_prims = m};
+        bm_cpu_geom_bvh *bb = NULL;
+        CHECK(bm_cpu_geom_bvh_create(&bd, pts, NULL, &bb, NULL) == BM_OK,
+              "blob bvh");
+        CHECK(bm_cpu_geom_point_nn(bb, qn, qs, BM_GEOM_PRIM_POINTS_F3, idx, d2,
+                                   NULL, NULL) == BM_OK,
+              "blob nn");
+        for (uint32_t q = 0u; q < qn; q++) {
+            CHECK(d2[q] == 0.0f, "blob nn q=%u d2=%g", q, (double)d2[q]);
+            CHECK(pts[3u * idx[q] + 0u] == qs[3u * q + 0u] &&
+                      pts[3u * idx[q] + 1u] == qs[3u * q + 1u] &&
+                      pts[3u * idx[q] + 2u] == qs[3u * q + 2u],
+                  "blob nn q=%u got=%u", q, idx[q]);
+        }
+        bm_cpu_geom_bvh_free(bb);
+
+        for (uint32_t i = 0u; i < m; i++) {
+            pts[3u * i + 0u] = 0.25f;
+            pts[3u * i + 1u] = -0.75f;
+            pts[3u * i + 2u] = 0.125f;
+        }
+        for (uint32_t q = 0u; q < qn; q++) {
+            qs[3u * q + 0u] = 0.25f;
+            qs[3u * q + 1u] = -0.75f;
+            qs[3u * q + 2u] = 0.125f;
+        }
+        bb = NULL;
+        CHECK(bm_cpu_geom_bvh_create(&bd, pts, NULL, &bb, NULL) == BM_OK,
+              "dup bvh");
+        CHECK(bm_cpu_geom_point_nn(bb, qn, qs, BM_GEOM_PRIM_POINTS_F3, idx, d2,
+                                   NULL, NULL) == BM_OK,
+              "dup nn");
+        for (uint32_t q = 0u; q < qn; q++) {
+            CHECK(idx[q] == 0u && d2[q] == 0.0f, "dup nn q=%u got=%u", q,
+                  idx[q]);
+        }
+        bm_cpu_geom_bvh_free(bb);
+        free(pts);
+        free(qs);
+        free(idx);
+        free(d2);
+    }
+
+    // 3. Known rigid (R, t) ICP recovery with large offset + outlier rejection.
     {
         const uint32_t n = 1024u;
         const float off[3] = {10000.0f, -20000.0f, 30000.0f};
