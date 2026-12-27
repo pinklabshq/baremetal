@@ -9353,6 +9353,94 @@ bm_status bm_gpu_comb_maxflow_f32_encode(
     }
 }
 
+// Max-flow AUTO route. The CPU push-relabel and the GPU wavefront solver
+// cross over by graph shape rather than by one size: a sparse graph hands over
+// at V ~ 32k, and a matching-shaped one (E ~ 3V, where the CPU's
+// augmenting-phase count grows with V) at V ~ 8k. That earlier handover
+// depends on the batch: above B = 8 the single-threadgroup GPU solver drops
+// from 1024 threads per group to 256 and loses the margin it needs on a
+// matching shape. A capacity dynamic range of 256 or more puts the GPU ahead
+// at every size, because the CPU pays for it in relabel cascades. Past those
+// sizes only local-arc graphs keep the CPU: the GPU solver pays one wavefront
+// per step of residual depth, so a chain or a mesh, whose arcs stay next to
+// their source vertex, scales the GPU cost with the graph diameter, while a
+// random or wide-expander graph of the same size finishes in a handful of
+// waves and wins there by up to 4x. Every crossing sits where the two engines
+// time within 10% of each other, so a graph landing just past a threshold
+// loses at most that much. Private buffers expose no host-side capacities, so
+// they stay on the GPU.
+#define MF_AUTO_RANGE_SAMPLES 256u
+#define MF_AUTO_RANGE_WIDE 256.0f
+#define MF_AUTO_V_MATCH 8192u
+#define MF_AUTO_V_SPARSE 32768u
+#define MF_AUTO_B_MATCH 8u
+#define MF_AUTO_SPAN_SAMPLES 256u
+#define MF_AUTO_SPAN_DIV 16u
+
+static int mf_cap_range_wide(const float *cap, uint64_t n_cap)
+{
+    if (cap == NULL || n_cap == 0ull) return 0;
+    const uint64_t stride =
+        n_cap > MF_AUTO_RANGE_SAMPLES ? n_cap / MF_AUTO_RANGE_SAMPLES : 1ull;
+    float lo = 0.0f, hi = 0.0f;
+    for (uint64_t i = 0ull; i < n_cap; i += stride) {
+        const float c = cap[i];
+        if (!(c > 0.0f)) continue;
+        if (lo == 0.0f || c < lo) lo = c;
+        if (c > hi) hi = c;
+    }
+    return lo > 0.0f && hi / lo >= MF_AUTO_RANGE_WIDE;
+}
+
+// Sampled mean arc span, as a fraction of the vertex count: a chain, a tree or
+// a mesh keeps its arcs next to their source vertex, a random or expander
+// graph spreads them over the whole index range. Only the sign of the
+// comparison matters, so 256 rows of the vertex range are enough.
+static int mf_arcs_local(const uint32_t *rp, const uint32_t *ci, uint32_t V,
+                         uint32_t E)
+{
+    if (rp == NULL || ci == NULL || V < 3u || E == 0u) return 0;
+    const uint32_t inner = V - 2u;
+    const uint32_t samples =
+        inner > MF_AUTO_SPAN_SAMPLES ? MF_AUTO_SPAN_SAMPLES : inner;
+    const uint32_t step = inner / samples;
+    const uint64_t limit = (uint64_t)V / MF_AUTO_SPAN_DIV;
+    uint64_t sum = 0ull, n = 0ull;
+    for (uint32_t v = 1u; v + 1u < V; v += step) {
+        const uint32_t b = rp[v], e = rp[v + 1u];
+        if (b >= e) continue;
+        const uint32_t to = ci[b + (e - b) / 2u];
+        sum += to > v ? (uint64_t)(to - v) : (uint64_t)(v - to);
+        n++;
+    }
+    return n > 0ull && sum <= n * limit;
+}
+
+static bm_comb_mode mf_auto_mode(const bm_comb_maxflow_desc *desc,
+                                 const float *cap, const uint32_t *rp,
+                                 const uint32_t *ci)
+{
+    const uint32_t V = desc->n_verts, E = desc->n_edges;
+    if (E == 0u) return BM_COMB_CPU;
+    uint64_t v_cut = (uint64_t)MF_AUTO_V_SPARSE;
+    if ((uint64_t)E * 2ull < (uint64_t)V * 7ull &&
+        desc->batch <= MF_AUTO_B_MATCH) {
+        v_cut = (uint64_t)MF_AUTO_V_MATCH;
+    }
+    if ((uint64_t)V <= v_cut) {
+        if ((uint64_t)E >= (uint64_t)V * 8ull) return BM_COMB_CPU;
+        if ((uint64_t)E * 2ull < (uint64_t)V * 5ull) return BM_COMB_CPU;
+        if (mf_cap_range_wide(cap, (uint64_t)desc->batch * (uint64_t)E)) {
+            return BM_COMB_GPU;
+        }
+        return BM_COMB_CPU;
+    }
+    const int deep_shape = (uint64_t)E >= (uint64_t)V * 8ull ||
+                           (uint64_t)E * 2ull < (uint64_t)V * 3ull;
+    if (deep_shape && mf_arcs_local(rp, ci, V, E)) return BM_COMB_CPU;
+    return BM_COMB_GPU;
+}
+
 bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                                   const bm_comb_maxflow_desc *desc,
                                   void *rp_ptr, void *ci_ptr, void *cap_ptr,
@@ -9413,21 +9501,34 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
 
         const uint64_t work = (uint64_t)B * ((uint64_t)V + E) * 32ull;
         const uint32_t nt = resolve_threads(params, work);
+        const float *cap_host =
+            cap_buf != nil ? (const float *)cap_buf.contents : NULL;
         bm_comb_mode eff = ctx->mode;
         if (eff == BM_COMB_AUTO) {
-            eff = (!has_priv && work < 500000ull) ? BM_COMB_CPU : BM_COMB_GPU;
+            eff = has_priv
+                      ? BM_COMB_GPU
+                      : mf_auto_mode(
+                            desc, cap_host,
+                            rp_buf != nil ? (const uint32_t *)rp_buf.contents
+                                          : NULL,
+                            ci_buf != nil ? (const uint32_t *)ci_buf.contents
+                                          : NULL);
         }
         uint64_t step = lcm_u64(cacheline_step_u64((uint64_t)E * 4ull), 32ull);
         if (cm_buf != nil) step = lcm_u64(step, cacheline_step_u64(V));
         if (eff == BM_COMB_HETERO && B <= step) {
-            eff = (work < 500000ull) ? BM_COMB_CPU : BM_COMB_GPU;
+            eff = mf_auto_mode(desc, cap_host,
+                               rp_buf != nil ? (const uint32_t *)rp_buf.contents
+                                             : NULL,
+                               ci_buf != nil ? (const uint32_t *)ci_buf.contents
+                                             : NULL);
         }
 
         if (eff == BM_COMB_CPU) {
             return bm_cpu_comb_maxflow_f32(
                 desc, (const uint32_t *)rp_buf.contents,
                 ci_buf != nil ? (const uint32_t *)ci_buf.contents : NULL,
-                cap_buf != nil ? (const float *)cap_buf.contents : NULL,
+                cap_host,
                 fl_buf != nil ? (float *)fl_buf.contents : NULL,
                 (float *)mf_buf.contents,
                 cm_buf != nil ? (uint8_t *)cm_buf.contents : NULL, params,
