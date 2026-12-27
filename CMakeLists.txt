@@ -511,6 +511,12 @@ target_link_libraries(baremetal PRIVATE
   "-framework Foundation"
   "-framework Metal"
   "-framework IOKit")
+# Every Objective-C file of the library starts with these two imports, and
+# parsing them is about half of each file's compile. C files get no precompiled
+# header, so the streaming-mode sources keep their own flags untouched.
+target_precompile_headers(baremetal PRIVATE
+  "$<$<COMPILE_LANGUAGE:OBJC>:<Foundation/Foundation.h$<ANGLE-R>>"
+  "$<$<COMPILE_LANGUAGE:OBJC>:<Metal/Metal.h$<ANGLE-R>>")
 
 add_executable(bm ${BM_SOURCES})
 # A command whose logic is one source file of the library rather than of the
@@ -528,6 +534,20 @@ target_link_libraries(bm PRIVATE
   "-framework MetalPerformanceShadersGraph"
   "-framework Accelerate"
   compression)
+# A file that imports less than the prefix still sees all of it. These three
+# would compile differently on the Apple side that bm vs times, so they parse
+# their own imports: the extra framework declarations change the code of the
+# first two, and the third calls the cblas_sgemm that Accelerate declares
+# without ACCELERATE_NEW_LAPACK. tests/check_pch_imports.cmake holds the rule
+# for files added later.
+set(BM_PCH_SKIP
+  tools/bm/vs_comb.m
+  tools/bm/vs_solver.m
+  tools/bm/vs_voronoi.m)
+target_precompile_headers(bm PRIVATE
+  "$<$<COMPILE_LANGUAGE:OBJC>:${CMAKE_CURRENT_SOURCE_DIR}/tools/bm/prefix.h>")
+set_source_files_properties(${BM_PCH_SKIP} PROPERTIES
+  SKIP_PRECOMPILE_HEADERS ON)
 set_target_properties(bm PROPERTIES
   INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
 
