@@ -59,6 +59,47 @@ bm_astro_gauss_legendre64(const double **nodes, const double **weights);
 #define ASTRO_HETERO_SPLIT_GAIN 1.15
 #define ASTRO_HETERO_SOLO_PROBE 16u
 #define ASTRO_AUTO_MIN_GPU_WORK 2000000ull
+// AUTO hands a call to the GPU once the work in it is worth more than one GPU
+// call's own start-up cost. Every GPU call pays a fixed 105-124 us submit and
+// wait (measured flat from 8 to 65536 items), so the threshold is a single work
+// count, not a count per dispatch: the propagation step loop runs inside one
+// kernel, one thread per item, which is also why n_steps stays in the work.
+//
+// The count is per operation because call_item_work's units are not
+// commensurate: one propagate item-step (320 units with J2 and RK4) costs ~1.5 ns
+// of CPU where one kepler item (400 units) costs ~6.2 ns, so the 2e6 that is
+// right for nothing else put a 100-step propagation's crossing at n = 63
+// (measured 531). Only propagate moves.
+//
+// Kepler keeps the shared constant. Its quiet-load crossing is n = 15,000 and
+// the CPU wins 3x there, but from n = 5,000 up the GPU wins back 2.4-3.7x as soon
+// as the cores are busy (12 spinners: 273-446 us on a one-thread CPU arm against
+// 98-248 us on the GPU, and 690 us against 176 us pooled), so no static kepler
+// cut holds both regimes and none of its rows moves.
+#define ASTRO_AUTO_KEPLER_MIN_WORK ASTRO_AUTO_MIN_GPU_WORK
+// Propagate also pays a per-step latency on the GPU that does not shrink with n
+// (a 128-item, 100-step call costs the same as a 1000-item one), which the CPU
+// does not pay: 0.6-3.3 us per step on top of the submit cost, so every step
+// moves the crossing to smaller n.
+//
+// The cut is set from the crossing measured with every core busy, not the quiet
+// one: a 100-step propagation at n = 512 costs 629 us on the CPU against 353 us
+// on the GPU there (n = 128 is 154 against 347, n = 256 312 against 352), and a
+// 1000-step one at n = 128 costs 1552 against 874. The step term therefore
+// starts at two steps, not one: 2e6 + 2.2e4 * (n_steps - 1) keeps n <= 128 at
+// 100 steps and n = 8 at 1000 steps - the rows that win in both regimes - and
+// leaves every one-step row exactly where main had it, which a flat `+ B *
+// n_steps` cannot do: it would move the n = 6,300 one-step row onto the CPU,
+// where it costs 134 us against the GPU's 102 us under load.
+#define ASTRO_AUTO_PROP_MIN_WORK 2000000.0
+#define ASTRO_AUTO_PROP_STEP_WORK 22000.0
+// The CPU arm runs on one thread for the rows AUTO now moves, i.e. for work at or
+// above the shared cut of the base commit (271494f: `work < 2e6 -> CPU`). A
+// single-threaded CPU arm moves 1.0-1.1x when every core is busy with other
+// work, where the pooled one collapses 17-151x (10wh-tomoac §7, 10wh-magmol §3).
+// Below that cut the route is main's already, so the caller's thread count is
+// kept and the call is the old code path unchanged.
+#define ASTRO_AUTO_ONE_THREAD_WORK ASTRO_AUTO_MIN_GPU_WORK
 #define ASTRO_TG 256u
 #define ASTRO_PROP_TG 64u
 #define ASTRO_OD_TG 128u
@@ -2519,6 +2560,26 @@ static double call_item_work(const astro_call *c)
     }
 }
 
+// Work above which AUTO places the call on the GPU. Operations that were not
+// measured keep the shared constant, so their routing does not move.
+static double call_auto_min_work(const astro_call *c)
+{
+    switch (c->op) {
+    case ASTRO_OP_KEPLER:
+        return ASTRO_AUTO_KEPLER_MIN_WORK;
+    case ASTRO_OP_PROP: {
+        const bm_astro_propagate_desc *d =
+            (const bm_astro_propagate_desc *)c->desc;
+        const double steps =
+            d->n_steps > 1u ? (double)(d->n_steps - 1u) : 0.0;
+        return ASTRO_AUTO_PROP_MIN_WORK +
+               ASTRO_AUTO_PROP_STEP_WORK * steps;
+    }
+    default:
+        return (double)ASTRO_AUTO_MIN_GPU_WORK;
+    }
+}
+
 static uint64_t call_shape_key(const astro_call *c)
 {
     switch (c->op) {
@@ -3249,11 +3310,17 @@ static bm_status run_sync(bm_gpu_astro *ctx, astro_call *call,
     const double work = item_work * (double)call->n;
     bm_astro_mode eff = ctx->mode;
     if (eff == BM_ASTRO_AUTO) {
-        eff = (!any_priv && work < (double)ASTRO_AUTO_MIN_GPU_WORK)
-                  ? BM_ASTRO_CPU
-                  : BM_ASTRO_GPU;
+        eff = (!any_priv && work < call_auto_min_work(call)) ? BM_ASTRO_CPU
+                                                             : BM_ASTRO_GPU;
     }
-    if (eff == BM_ASTRO_CPU) return cpu_full_op(call, params, info);
+    if (eff == BM_ASTRO_CPU) {
+        if (ctx->mode == BM_ASTRO_AUTO &&
+            work >= (double)ASTRO_AUTO_ONE_THREAD_WORK) {
+            const bm_astro_params one = {1u, params ? params->flags : 0u};
+            return cpu_full_op(call, &one, info);
+        }
+        return cpu_full_op(call, params, info);
+    }
     const uint32_t threads = params ? params->threads : 0u;
     const int op = call->op;
 

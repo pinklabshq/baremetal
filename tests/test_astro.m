@@ -2463,6 +2463,107 @@ static void test_hw_gpu_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_astro_free(het);
 }
 
+// ---------------------------------------------------------------------------
+// AUTO routing (hw)
+// ---------------------------------------------------------------------------
+
+// AUTO must hand each call to the engine that is cheaper on it, and must produce
+// that engine's own output byte for byte. info.gpu_ns is 0.0 exactly when no
+// command buffer ran, so it is the route assertion; no wall-clock timing is
+// asserted here. The shapes straddle both cuts: descend and ascend across them
+// at 1, 4, 100 and 1000 steps.
+static void test_hw_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_astro *c_auto = make_ctx(dev, q, BM_ASTRO_AUTO);
+    bm_gpu_astro *c_gpu = make_ctx(dev, q, BM_ASTRO_GPU);
+    bm_gpu_astro *c_cpu = make_ctx(dev, q, BM_ASTRO_CPU);
+    CHECK(c_auto && c_gpu && c_cpu, "auto route ctx");
+
+    static const struct {
+        uint32_t n, steps;
+        int gpu;
+    } prop_rows[] = {
+        {128u, 100u, 0},  {256u, 100u, 1},   {1024u, 100u, 1},
+        {4096u, 4u, 1},   {16384u, 4u, 1},   {65536u, 1u, 1},
+        {8u, 1000u, 0},   {1024u, 1000u, 1}, {6000u, 1u, 0},
+        {7000u, 1u, 0},
+    };
+    for (size_t r = 0; r < sizeof prop_rows / sizeof prop_rows[0]; r++) {
+        const uint32_t n = prop_rows[r].n;
+        float *x = malloc((size_t)n * 24u);
+        uint64_t rng = 0xA0C0ull + 31u * (uint64_t)n + prop_rows[r].steps;
+        for (uint32_t i = 0u; i < n; i++) {
+            double sv[6];
+            random_leo(&rng, sv);
+            for (int k = 0; k < 6; k++) x[i * 6u + k] = (float)sv[k];
+        }
+        bm_astro_propagate_desc pd =
+            earth_prop_desc(n, prop_rows[r].steps, 10.0f, 0, 0);
+        id<MTLBuffer> bx = shared_copy(dev, x, (size_t)n * 24u);
+        id<MTLBuffer> b_auto = shared_copy(dev, NULL, (size_t)n * 24u);
+        id<MTLBuffer> b_eng = shared_copy(dev, NULL, (size_t)n * 24u);
+        bm_astro_propagate_info info;
+        memset(&info, 0, sizeof info);
+        CHECK_CONT(bm_gpu_astro_propagate_f32(c_auto, &pd, B(bx), NULL,
+                                              B(b_auto), NULL,
+                                              &info) == BM_OK,
+                   "auto prop n %u", n);
+        CHECK_CONT((info.gpu_ns > 0.0) == (prop_rows[r].gpu != 0),
+                   "auto prop routed %s at n %u steps %u (gpu_ns %.0f)",
+                   info.gpu_ns > 0.0 ? "GPU" : "CPU", n, prop_rows[r].steps,
+                   info.gpu_ns);
+        bm_gpu_astro *eng = prop_rows[r].gpu ? c_gpu : c_cpu;
+        CHECK_CONT(bm_gpu_astro_propagate_f32(eng, &pd, B(bx), NULL, B(b_eng),
+                                              NULL, NULL) == BM_OK,
+                   "engine prop n %u", n);
+        CHECK_CONT(memcmp(b_auto.contents, b_eng.contents,
+                          (size_t)n * 24u) == 0,
+                   "auto prop output n %u steps %u is not the routed engine's",
+                   n, prop_rows[r].steps);
+        free(x);
+    }
+
+    static const struct {
+        uint32_t n;
+        int gpu;
+    } kepler_rows[] = {
+        {1024u, 0}, {4096u, 0}, {5000u, 1}, {8192u, 1}, {16384u, 1},
+        {65536u, 1},
+    };
+    for (size_t r = 0; r < sizeof kepler_rows / sizeof kepler_rows[0]; r++) {
+        const uint32_t n = kepler_rows[r].n;
+        float *x = malloc((size_t)n * 24u), *dt = malloc((size_t)n * 4u);
+        make_kepler_set(0xB17Eull + n, n, x, dt);
+        bm_astro_kepler_desc kd = {n, 0u, (float)MU_EARTH};
+        id<MTLBuffer> bx = shared_copy(dev, x, (size_t)n * 24u);
+        id<MTLBuffer> bd = shared_copy(dev, dt, (size_t)n * 4u);
+        id<MTLBuffer> b_auto = shared_copy(dev, NULL, (size_t)n * 24u);
+        id<MTLBuffer> b_eng = shared_copy(dev, NULL, (size_t)n * 24u);
+        bm_astro_kepler_info info;
+        memset(&info, 0, sizeof info);
+        CHECK_CONT(bm_gpu_astro_kepler_f32(c_auto, &kd, B(bx), B(bd),
+                                           B(b_auto), NULL, NULL,
+                                           &info) == BM_OK,
+                   "auto kepler n %u", n);
+        CHECK_CONT((info.gpu_ns > 0.0) == (kepler_rows[r].gpu != 0),
+                   "auto kepler routed %s at n %u (gpu_ns %.0f)",
+                   info.gpu_ns > 0.0 ? "GPU" : "CPU", n, info.gpu_ns);
+        bm_gpu_astro *eng = kepler_rows[r].gpu ? c_gpu : c_cpu;
+        CHECK_CONT(bm_gpu_astro_kepler_f32(eng, &kd, B(bx), B(bd), B(b_eng),
+                                           NULL, NULL, NULL) == BM_OK,
+                   "engine kepler n %u", n);
+        CHECK_CONT(memcmp(b_auto.contents, b_eng.contents,
+                          (size_t)n * 24u) == 0,
+                   "auto kepler output n %u is not the routed engine's", n);
+        free(x);
+        free(dt);
+    }
+
+    bm_gpu_astro_free(c_auto);
+    bm_gpu_astro_free(c_gpu);
+    bm_gpu_astro_free(c_cpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2480,6 +2581,7 @@ int main(int argc, char **argv)
             test_hw_single_cb_encode(dev, q);
             test_hw_nonfinite_vs_range(dev, q);
             test_hw_gpu_tsan_stress(dev, q);
+            test_hw_auto_route(dev, q);
             if (g_fail == 0) printf("test_astro hw: PASS\n");
             return g_fail == 0 ? 0 : 1;
         }
