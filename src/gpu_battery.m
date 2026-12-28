@@ -69,43 +69,6 @@ BAT_HIDDEN bm_status bm_battery_cpu_bms_ekf_range(
 #define BAT_HETERO_SNAP_RATIO 1.25
 #define BAT_HETERO_OH_CAP_NS 80000ull
 
-// AUTO CPU arms. The GPU arm of every pillar is latency-bound (roughly flat in batch),
-// the CPU arm is roughly linear in batch, so each pillar has a batch crossover, measured
-// with paired interleaved CPU/GPU runs at load 3-33 on an M4 Pro. The cuts are the
-// crossover pulled in until the CPU arm still wins with the machine saturated: all of
-// these arms dispatch through bm_sme_pool_run with 4-10 threads, and with 12 foreign
-// spinners on the 10 P-cores a pooled arm loses 2-21x (bms_ekf) to 27-100x (thermal3d)
-// while the GPU arm stays flat. A route therefore only survives saturation when its
-// normal-load margin exceeds that collapse.
-//   spme  batch <= 256   4-9x CPU at 64-256, still 1.4-9.5x with 12 spinners.
-//   dfn   batch <= 8     2-4x CPU at 1-8; batch 16 is 1.1x on the GPU when saturated.
-//   eis   work  <= 3200  5-8x CPU at work 3200 (32 x Nf 100), GPU ahead from 6400.
-//   aging batch <= 512   3-6x CPU at 64-512; batch 1024 is a 1.1x tie when saturated.
-//   ekf   batch <= 64    44x CPU at 64, but 3-21x collapse above it: batch 256 is 2.5x
-//                        behind the GPU when saturated, and above 8192 the HETERO split
-//                        beats both single engines (3558 us against 6673 us CPU at 65536),
-//                        so the large batches stay on the split.
-// EIS is the one exception to a batch rule: its GPU arm is flat in n_freqs (231 us at
-// batch 256 with Nf=50 against 180 us at Nf=500) while the CPU arm is linear in
-// batch*n_freqs, so its cut is a work cut. thermal3d has no AUTO CPU arm at all: every
-// pack measured, down to 512 voxels, puts the 10-thread CPU arm 8.5-20.8x behind the GPU
-// under saturation, so AUTO keeps its old GPU route there.
-#define BAT_AUTO_CPU_MAX_BATCH_SPME 256u
-#define BAT_AUTO_CPU_MAX_BATCH_DFN 8u
-#define BAT_AUTO_CPU_MAX_BATCH_AGING 512u
-#define BAT_AUTO_CPU_MAX_BATCH_EKF 64u
-#define BAT_AUTO_CPU_MAX_WORK_EIS 3200ull
-
-// AUTO placement for a batched pillar: CPU at or below the measured crossover,
-// then the pillar's own HETERO/GPU cut.
-static inline bm_battery_mode auto_batch_mode(uint32_t batch, uint32_t cpu_max,
-                                              uint32_t hetero_min, int any_priv)
-{
-    if (any_priv) return BM_BATTERY_GPU;
-    if (batch <= cpu_max) return BM_BATTERY_CPU;
-    return batch >= hetero_min ? BM_BATTERY_HETERO : BM_BATTERY_GPU;
-}
-
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) snprintf(msg, sz, "%s", text);
@@ -3771,8 +3734,9 @@ bm_status bm_gpu_battery_spme_f32(bm_gpu_battery *ctx, bm_battery_buf cell_cfg,
     }
     bm_battery_mode eff = ctx->mode;
     if (eff == BM_BATTERY_AUTO) {
-        eff = auto_batch_mode(params->batch, BAT_AUTO_CPU_MAX_BATCH_SPME, 128u,
-                              any_priv);
+        eff = any_priv ? BM_BATTERY_GPU
+                       : (params->batch >= 128u ? BM_BATTERY_HETERO
+                                                : BM_BATTERY_GPU);
     }
     if (eff == BM_BATTERY_CPU) {
         return bm_cpu_battery_spme_f32(
@@ -4134,8 +4098,9 @@ bm_status bm_gpu_battery_dfn_f32(bm_gpu_battery *ctx, bm_battery_buf cell_cfg,
     }
     bm_battery_mode eff = ctx->mode;
     if (eff == BM_BATTERY_AUTO) {
-        eff = auto_batch_mode(params->batch, BAT_AUTO_CPU_MAX_BATCH_DFN, 32u,
-                              any_priv);
+        eff = any_priv ? BM_BATTERY_GPU
+                       : (params->batch >= 32u ? BM_BATTERY_HETERO
+                                               : BM_BATTERY_GPU);
     }
     if (eff == BM_BATTERY_CPU) {
         return bm_cpu_battery_dfn_f32(
@@ -4451,13 +4416,9 @@ bm_status bm_gpu_battery_eis_f32(bm_gpu_battery *ctx,
     }
     bm_battery_mode eff = ctx->mode;
     if (eff == BM_BATTERY_AUTO) {
-        const uint64_t work =
-            (uint64_t)params->batch * (params->n_freqs == 0u ? 1u : params->n_freqs);
         eff = any_priv ? BM_BATTERY_GPU
-                       : (work <= BAT_AUTO_CPU_MAX_WORK_EIS
-                              ? BM_BATTERY_CPU
-                              : (params->batch >= 256u ? BM_BATTERY_HETERO
-                                                       : BM_BATTERY_GPU));
+                       : (params->batch >= 256u ? BM_BATTERY_HETERO
+                                                : BM_BATTERY_GPU);
     }
     if (eff == BM_BATTERY_CPU) {
         return bm_cpu_battery_eis_f32(
@@ -4752,8 +4713,9 @@ bm_status bm_gpu_battery_aging_f32(bm_gpu_battery *ctx,
     }
     bm_battery_mode eff = ctx->mode;
     if (eff == BM_BATTERY_AUTO) {
-        eff = auto_batch_mode(params->batch, BAT_AUTO_CPU_MAX_BATCH_AGING, 256u,
-                              any_priv);
+        eff = any_priv ? BM_BATTERY_GPU
+                       : (params->batch >= 256u ? BM_BATTERY_HETERO
+                                                : BM_BATTERY_GPU);
     }
     if (eff == BM_BATTERY_CPU) {
         return bm_cpu_battery_aging_f32(
@@ -5179,9 +5141,7 @@ bm_status bm_gpu_battery_thermal3d_f32(
     }
     bm_battery_mode eff = ctx->mode;
     if (eff == BM_BATTERY_AUTO || eff == BM_BATTERY_HETERO) {
-        // Coupled 3D ADI stencil executes in one single-CB GPU command buffer. No AUTO
-        // CPU arm: with the machine saturated every pack measured, down to 512 voxels,
-        // puts the pooled CPU arm 8.5-20.8x behind this one.
+        // Coupled 3D ADI stencil executes in one single-CB GPU command buffer
         eff = BM_BATTERY_GPU;
     }
     if (eff == BM_BATTERY_CPU) {
@@ -5451,8 +5411,9 @@ bm_status bm_gpu_battery_bms_ekf_f32(
     }
     bm_battery_mode eff = ctx->mode;
     if (eff == BM_BATTERY_AUTO) {
-        eff = auto_batch_mode(params->batch, BAT_AUTO_CPU_MAX_BATCH_EKF, 256u,
-                              any_priv);
+        eff = any_priv ? BM_BATTERY_GPU
+                       : (params->batch >= 256u ? BM_BATTERY_HETERO
+                                                : BM_BATTERY_GPU);
     }
     if (eff == BM_BATTERY_CPU) {
         return bm_cpu_battery_bms_ekf_f32(
