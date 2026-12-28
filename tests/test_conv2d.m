@@ -1139,6 +1139,134 @@ static void test_hetero_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
                   BM_CONV2D_F32, 0, BM_CONV2D_ACT_NONE), 405u, 1);
 }
 
+// AUTO picks between the GPU and its paired CPU plan. Assert the route through
+// the gpu_ns field the engine reports (0.0 when no command buffer ran) and hold
+// AUTO's bytes against the explicit CPU plan it is supposed to have taken.
+static void check_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                             const char *name, bm_conv2d_desc d, uint32_t seed,
+                             int want_cpu)
+{
+    uint32_t ho = 0u, wo = 0u;
+    CHECK(bm_conv2d_desc_check(&d, &ho, &wo) == BM_OK);
+    const size_t eb = d.dtype == BM_CONV2D_F32 ? 4u : 2u;
+    const size_t in_n = (size_t)d.n * d.hi * d.wi * d.ci;
+    const size_t w_n = (size_t)d.co * d.kh * d.kw * (d.ci / d.groups);
+    const size_t o_n = (size_t)d.n * ho * wo * d.co;
+    const size_t b_n = (size_t)d.co;
+
+    id<MTLBuffer> bi = [dev newBufferWithLength:in_n * eb
+                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bw = [dev newBufferWithLength:w_n * eb
+                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bb = [dev newBufferWithLength:b_n * eb
+                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bo = [dev newBufferWithLength:o_n * eb
+                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> br = [dev newBufferWithLength:o_n * eb
+                                        options:MTLResourceStorageModeShared];
+    fill_rand(bi.contents, in_n, d.dtype, seed, 0.5f);
+    fill_rand(bw.contents, w_n, d.dtype, seed + 1u, 0.25f);
+    fill_rand(bb.contents, b_n, d.dtype, seed + 2u, 0.25f);
+    memset(bo.contents, 0, o_n * eb);
+    memset(br.contents, 0, o_n * eb);
+
+    char msg[256];
+    bm_gpu_conv2d *plan = NULL;
+    bm_gpu_conv2d *ref = NULL;
+    CHECK(bm_gpu_conv2d_create((__bridge void *)dev, (__bridge void *)q, &d,
+                               &plan, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_conv2d_create((__bridge void *)dev, (__bridge void *)q, &d,
+                               &ref, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_conv2d_prepare(plan, BM_CONV2D_AUTO, (__bridge void *)bw, 0u,
+                                msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_conv2d_prepare(ref, BM_CONV2D_CPU, (__bridge void *)bw, 0u,
+                                msg, sizeof msg) == BM_OK);
+
+    // First call primes the plan, the second one is the one we assert on.
+    double gpu_ns = -1.0;
+    CHECK(bm_gpu_conv2d_run(plan, (__bridge void *)bi, (__bridge void *)bw,
+                            (__bridge void *)bb, (__bridge void *)bo,
+                            BM_CONV2D_AUTO, NULL) == BM_OK);
+    CHECK(bm_gpu_conv2d_run(plan, (__bridge void *)bi, (__bridge void *)bw,
+                            (__bridge void *)bb, (__bridge void *)bo,
+                            BM_CONV2D_AUTO, &gpu_ns) == BM_OK);
+    CHECK(bm_gpu_conv2d_run(ref, (__bridge void *)bi, (__bridge void *)bw,
+                            (__bridge void *)bb, (__bridge void *)br,
+                            BM_CONV2D_CPU, NULL) == BM_OK);
+
+    if (want_cpu) {
+        if (gpu_ns != 0.0) {
+            fprintf(stderr, "FAIL [auto.%s]: expected the CPU arm, gpu_ns=%g\n",
+                    name, gpu_ns);
+            failures++;
+        }
+        double max_d = 0.0;
+        for (size_t i = 0u; i < o_n; i++) {
+            double a = read_el(bo.contents, i, d.dtype);
+            double r = read_el(br.contents, i, d.dtype);
+            double df = fabs(a - r);
+            if (df > max_d) {
+                max_d = df;
+            }
+        }
+        if (max_d != 0.0) {
+            fprintf(stderr, "FAIL [auto.%s]: CPU arm differs from the CPU plan "
+                            "by %g\n", name, max_d);
+            failures++;
+        }
+    } else if (!(gpu_ns > 0.0)) {
+        fprintf(stderr, "FAIL [auto.%s]: expected the GPU arm, gpu_ns=%g\n",
+                name, gpu_ns);
+        failures++;
+    }
+
+    bm_gpu_conv2d_free(ref);
+    bm_gpu_conv2d_free(plan);
+}
+
+static void test_auto_routing(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    // Small work: the CPU arm has to win the route.
+    check_auto_route(dev, q, "1x1x1",
+        make_desc(1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 601u, 1);
+    // One-token 64->64 channel mixer (1x1 spatial): 97.5 us on the GPU floor
+    // against 0.4 us on the CPU plan before this change.
+    check_auto_route(dev, q, "token.mixer.1x1.64",
+        make_desc(1, 1, 1, 64, 64, 1, 1, 1, 1, 0, 0, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 602u, 1);
+    check_auto_route(dev, q, "3x3.8x8.16",
+        make_desc(1, 8, 8, 16, 16, 3, 3, 1, 1, 1, 1, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 603u, 1);
+    check_auto_route(dev, q, "3x3.16x16.32",
+        make_desc(1, 16, 16, 32, 32, 3, 3, 1, 1, 1, 1, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 604u, 1);
+    check_auto_route(dev, q, "3x3.s2.11x11.24",
+        make_desc(1, 11, 11, 24, 40, 3, 3, 2, 2, 1, 1, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 605u, 1);
+    check_auto_route(dev, q, "1x1.64x64.8",
+        make_desc(1, 64, 64, 8, 64, 1, 1, 1, 1, 0, 0, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 606u, 1);
+    check_auto_route(dev, q, "batch.4x4.8",
+        make_desc(8, 4, 4, 8, 8, 1, 1, 1, 1, 0, 0, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 607u, 1);
+    // Small work, but a shape whose CPU path loses: grouped, and a 5x5 stride-2
+    // with 8 channels.
+    check_auto_route(dev, q, "grouped.3x3.32x32",
+        make_desc(1, 32, 32, 64, 64, 3, 3, 1, 1, 1, 1, 1, 1, 16,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 608u, 0);
+    check_auto_route(dev, q, "5x5.s2.32x32.8",
+        make_desc(1, 32, 32, 8, 16, 5, 5, 2, 2, 2, 2, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 609u, 0);
+    // Large work stays on the GPU.
+    check_auto_route(dev, q, "3x3.224x224.64",
+        make_desc(1, 224, 224, 64, 64, 3, 3, 1, 1, 1, 1, 1, 1, 1,
+                  BM_CONV2D_F32, 1, BM_CONV2D_ACT_NONE), 610u, 0);
+    check_auto_route(dev, q, "3x3.112x112.128.b8",
+        make_desc(8, 112, 112, 128, 128, 3, 3, 1, 1, 1, 1, 1, 1, 1,
+                  BM_CONV2D_F16, 1, BM_CONV2D_ACT_NONE), 611u, 0);
+}
+
 static void test_gpu_validation_and_private(id<MTLDevice> dev,
                                             id<MTLCommandQueue> q)
 {
@@ -1385,6 +1513,7 @@ int main(int argc, char **argv)
                 test_gpu_f32_acc_trap(dev, q);
                 test_mpsgraph_parity(dev, q);
                 test_hetero_parity(dev, q);
+                test_auto_routing(dev, q);
                 test_gpu_validation_and_private(dev, q);
                 test_gpu_concurrency(dev, q);
             }
