@@ -2712,6 +2712,286 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, bm_gpu_aero *g_gpu,
     }
 }
 
+// AUTO must reach the CPU arm on the shapes below each cut and must leave the
+// existing GPU and HETERO arms alone above it. Both engines report gpu_ns, which
+// stays 0.0 when no command buffer ran, so the route is asserted on that rather
+// than on wall time. On every CPU route the output must be bit-identical to the
+// explicit CPU engine: same function, same input, nothing in between.
+//
+// The "above" shapes are chosen to sit exactly on each pillar's HETERO batch
+// threshold, because that guard is the part most likely to be broken by a later
+// edit: a CPU arm that reaches past it turns a 2.5x HETERO win into a loss.
+static void test_hw_auto_routes(id<MTLDevice> dev, bm_gpu_aero *g_auto,
+                                bm_gpu_aero *g_cpu)
+{
+    printf("[aero_hw] AUTO route: CPU arm below the cut, GPU/HETERO above...\n");
+    bm_aero_buf nb = {NULL, 0u};
+
+    // 1. BL: CPU while batch <= 64 and (n_stations <= 1024 or batch <= 16).
+    //    (2,16) and (64,16) are CPU; (256,32) is HETERO; (128,16) is over the
+    //    batch bound; (128,2048) is over both terms.
+    for (int tag = 0; tag < 4; tag++) {
+        const int cpu_row = (tag < 2);
+        const uint32_t B = tag == 0 ? 2u : (tag == 1 ? 64u : (tag == 2 ? 256u : 128u));
+        const uint32_t S = tag == 0 ? 16u : (tag == 1 ? 16u : (tag == 2 ? 32u : 2048u));
+        const size_t sz = (size_t)B * S * 4u;
+        float *sa = (float *)malloc(sz), *ue = (float *)malloc(sz);
+        float *re = (float *)malloc(B * 4u);
+        for (uint32_t b = 0u; b < B; b++) {
+            build_bl_profile(S, 0.01 * (double)(b % 40u), sa + b * S,
+                             ue + b * S);
+            re[b] = 1.0e5f * powf(1.05f, (float)b);
+        }
+        id<MTLBuffer> bsa = make_shared_buf(dev, sa, sz);
+        id<MTLBuffer> bue = make_shared_buf(dev, ue, sz);
+        id<MTLBuffer> bre = make_shared_buf(dev, re, B * 4u);
+        id<MTLBuffer> bth = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> bh = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> bcf = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> bsm = make_shared_buf(dev, NULL, B * 32u);
+        id<MTLBuffer> cth = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> ch = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> ccf = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> csm = make_shared_buf(dev, NULL, B * 32u);
+        bm_aero_bl_params bp = bm_aero_bl_params_default(B, S);
+        bm_aero_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_aero_bl_f32(g_auto, wrap_buf(bsa, 0), wrap_buf(bue, 0),
+                                 wrap_buf(bre, 0), wrap_buf(bth, 0),
+                                 wrap_buf(bh, 0), wrap_buf(bcf, 0),
+                                 wrap_buf(bsm, 0), &bp, &ia) == BM_OK);
+        if (cpu_row) {
+            CHECK(bm_gpu_aero_bl_f32(g_cpu, wrap_buf(bsa, 0), wrap_buf(bue, 0),
+                                     wrap_buf(bre, 0), wrap_buf(cth, 0),
+                                     wrap_buf(ch, 0), wrap_buf(ccf, 0),
+                                     wrap_buf(csm, 0), &bp, NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == B);
+            CHECK(memcmp(bth.contents, cth.contents, sz) == 0);
+            CHECK(memcmp(bh.contents, ch.contents, sz) == 0);
+            CHECK(memcmp(bcf.contents, ccf.contents, sz) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+        free(sa); free(ue); free(re);
+    }
+
+    // 2. Panel2D: CPU below batch 16 while n_panels <= 32 or batch*n <= 32768.
+    //    (1,16) and (8,24) are CPU; (16,128) is HETERO.
+    for (int tag = 0; tag < 3; tag++) {
+        const int cpu_row = (tag < 2);
+        const uint32_t B = tag == 0 ? 1u : (tag == 1 ? 8u : 16u);
+        const uint32_t N = tag == 0 ? 16u : (tag == 1 ? 24u : 128u);
+        const size_t gsz = (size_t)B * (N + 1u) * 8u;
+        float *xy = (float *)malloc(gsz);
+        float *al = (float *)malloc(B * 4u), *mc = (float *)malloc(B * 4u);
+        for (uint32_t b = 0u; b < B; b++) {
+            build_naca4_airfoil(N, 0.01 * (double)(b % 3u), 0.4,
+                                0.10 + 0.01 * (double)(b % 3u),
+                                xy + (size_t)b * (N + 1u) * 2u);
+            al[b] = -0.02f + 0.001f * (float)b;
+            mc[b] = 0.25f + 0.002f * (float)b;
+        }
+        id<MTLBuffer> bxy = make_shared_buf(dev, xy, gsz);
+        id<MTLBuffer> bal = make_shared_buf(dev, al, B * 4u);
+        id<MTLBuffer> bmc = make_shared_buf(dev, mc, B * 4u);
+        id<MTLBuffer> bg = make_shared_buf(dev, NULL, (size_t)B * (N + 1u) * 4u);
+        id<MTLBuffer> bv = make_shared_buf(dev, NULL, (size_t)B * N * 4u);
+        id<MTLBuffer> bcp = make_shared_buf(dev, NULL, (size_t)B * N * 4u);
+        id<MTLBuffer> bco = make_shared_buf(dev, NULL, B * 32u);
+        id<MTLBuffer> cg = make_shared_buf(dev, NULL, (size_t)B * (N + 1u) * 4u);
+        id<MTLBuffer> cv = make_shared_buf(dev, NULL, (size_t)B * N * 4u);
+        id<MTLBuffer> ccp = make_shared_buf(dev, NULL, (size_t)B * N * 4u);
+        id<MTLBuffer> cco = make_shared_buf(dev, NULL, B * 32u);
+        bm_aero_panel2d_params pp =
+            bm_aero_panel2d_params_default(B, N, BM_AERO_COMP_PRANDTL_GLAUERT);
+        bm_aero_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_aero_panel2d_f32(g_auto, wrap_buf(bxy, 0), wrap_buf(bal, 0),
+                                      wrap_buf(bmc, 0), wrap_buf(bg, 0),
+                                      wrap_buf(bv, 0), wrap_buf(bcp, 0),
+                                      wrap_buf(bco, 0), &pp, &ia) == BM_OK);
+        if (cpu_row) {
+            CHECK(bm_gpu_aero_panel2d_f32(
+                      g_cpu, wrap_buf(bxy, 0), wrap_buf(bal, 0),
+                      wrap_buf(bmc, 0), wrap_buf(cg, 0), wrap_buf(cv, 0),
+                      wrap_buf(ccp, 0), wrap_buf(cco, 0), &pp, NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == B);
+            CHECK(memcmp(bg.contents, cg.contents,
+                         (size_t)B * (N + 1u) * 4u) == 0);
+            CHECK(memcmp(bcp.contents, ccp.contents, (size_t)B * N * 4u) == 0);
+            CHECK(memcmp(bco.contents, cco.contents, B * 32u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+        free(xy); free(al); free(mc);
+    }
+
+    // 3. Lifting line: CPU below batch 32 (the HETERO threshold), and then only
+    //    while batch*n_stations <= 1048576. (4,4) is CPU; (32,16) is HETERO.
+    //    Small buffers on purpose: this boundary is the batch guard, not size.
+    for (int tag = 0; tag < 2; tag++) {
+        const int cpu_row = (tag == 0);
+        const uint32_t B = tag == 0 ? 4u : 32u, M = tag == 0 ? 4u : 16u;
+        const size_t sz = (size_t)B * M * 4u;
+        float *ch = (float *)malloc(sz), *tw = (float *)malloc(sz);
+        float *cfg = (float *)malloc(B * 32u);
+        for (uint32_t b = 0u; b < B; b++) {
+            build_ll_wing(M, 1.0, 1, 0.0, ch + b * M, tw + b * M);
+            cfg[b * 8u + 0u] = 10.0f;
+            cfg[b * 8u + 1u] = 30.0f + 0.01f * (float)b;
+            cfg[b * 8u + 2u] = -0.02f + 0.0005f * (float)b;
+            cfg[b * 8u + 3u] = 6.0f;
+            cfg[b * 8u + 4u] = -0.05f;
+            cfg[b * 8u + 5u] = 1.2f;
+            cfg[b * 8u + 6u] = 0.008f;
+            cfg[b * 8u + 7u] = 0.02f;
+        }
+        id<MTLBuffer> bch = make_shared_buf(dev, ch, sz);
+        id<MTLBuffer> btw = make_shared_buf(dev, tw, sz);
+        id<MTLBuffer> bcfg = make_shared_buf(dev, cfg, B * 32u);
+        id<MTLBuffer> bg = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> bwo = make_shared_buf(dev, NULL, B * 32u);
+        id<MTLBuffer> cg = make_shared_buf(dev, NULL, sz);
+        id<MTLBuffer> cwo = make_shared_buf(dev, NULL, B * 32u);
+        bm_aero_ll_params lp = bm_aero_ll_params_default(B, M);
+        bm_aero_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_aero_lifting_line_f32(
+                  g_auto, wrap_buf(bch, 0), wrap_buf(btw, 0), wrap_buf(bcfg, 0),
+                  nb, nb, nb, wrap_buf(bg, 0), nb, nb, nb, wrap_buf(bwo, 0),
+                  &lp, &ia) == BM_OK);
+        if (cpu_row) {
+            CHECK(bm_gpu_aero_lifting_line_f32(
+                      g_cpu, wrap_buf(bch, 0), wrap_buf(btw, 0),
+                      wrap_buf(bcfg, 0), nb, nb, nb, wrap_buf(cg, 0), nb, nb,
+                      nb, wrap_buf(cwo, 0), &lp, NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == B);
+            CHECK(memcmp(bg.contents, cg.contents, sz) == 0);
+            CHECK(memcmp(bwo.contents, cwo.contents, B * 32u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+        free(ch); free(tw); free(cfg);
+    }
+
+    // 4. BEMT: CPU below batch 256 while batch*n_stations <= 256. (1,4) and
+    //    (1,256) are CPU; (256,8) is HETERO; (128,4) is over the work term,
+    //    which is where it has to sit - at load 20 it loses on the CPU.
+    for (int tag = 0; tag < 4; tag++) {
+        const int cpu_row = (tag < 2);
+        const uint32_t B = tag == 0 ? 1u : (tag == 1 ? 1u : (tag == 2 ? 256u : 128u));
+        const uint32_t Nr = tag == 0 ? 4u : (tag == 1 ? 256u : (tag == 2 ? 8u : 4u));
+        float *blade = (float *)malloc((size_t)Nr * 32u);
+        float *opb = (float *)malloc(B * 16u);
+        float ps[4] = {0.25f, 0.05f, 1.1f, 1.8f};
+        build_bemt_ideal_turbine(Nr, 3u, 0.2, 5.0, 7.0, 0.01, blade);
+        for (uint32_t b = 0u; b < B; b++) {
+            opb[b * 4u + 0u] = 6.0f + 0.05f * (float)b;
+            opb[b * 4u + 1u] = 10.0f + 0.05f * (float)b;
+            opb[b * 4u + 2u] = -0.02f + 0.001f * (float)(b % 20u);
+            opb[b * 4u + 3u] = 1.225f;
+        }
+        id<MTLBuffer> bbl = make_shared_buf(dev, blade, (size_t)Nr * 32u);
+        id<MTLBuffer> bps = make_shared_buf(dev, ps, 16u);
+        id<MTLBuffer> bop = make_shared_buf(dev, opb, B * 16u);
+        id<MTLBuffer> bph = make_shared_buf(dev, NULL, (size_t)B * Nr * 4u);
+        id<MTLBuffer> bpf = make_shared_buf(dev, NULL, B * 32u);
+        id<MTLBuffer> cph = make_shared_buf(dev, NULL, (size_t)B * Nr * 4u);
+        id<MTLBuffer> cpf = make_shared_buf(dev, NULL, B * 32u);
+        bm_aero_bemt_params bp = bm_aero_bemt_params_default(
+            B, Nr, 3u, BM_AERO_BEMT_TURBINE, 0.2f, 5.0f);
+        bm_aero_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_aero_bemt_f32(g_auto, wrap_buf(bbl, 0), wrap_buf(bps, 0),
+                                   wrap_buf(bop, 0), wrap_buf(bph, 0), nb, nb,
+                                   nb, nb, wrap_buf(bpf, 0), &bp, &ia) == BM_OK);
+        if (cpu_row) {
+            CHECK(bm_gpu_aero_bemt_f32(g_cpu, wrap_buf(bbl, 0), wrap_buf(bps, 0),
+                                       wrap_buf(bop, 0), wrap_buf(cph, 0), nb,
+                                       nb, nb, nb, wrap_buf(cpf, 0), &bp,
+                                       NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == B);
+            CHECK(memcmp(bph.contents, cph.contents, (size_t)B * Nr * 4u) == 0);
+            CHECK(memcmp(bpf.contents, cpf.contents, B * 32u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+        free(blade); free(opb);
+    }
+
+    // 5. Flutter p-k: CPU below batch 64 while n_modes <= 16 or
+    //    batch*n_modes^3 <= 1048576. (2,4) is CPU; (64,8) is HETERO; (48,32) is
+    //    over the cubic work term.
+    for (int tag = 0; tag < 3; tag++) {
+        const int cpu_row = (tag == 0);
+        const uint32_t B = tag == 0 ? 2u : (tag == 1 ? 64u : 48u);
+        const uint32_t Nm = tag == 0 ? 4u : (tag == 1 ? 8u : 32u);
+        const size_t msz = (size_t)B * Nm * Nm * 4u;
+        float *M = (float *)calloc(msz / 4u, 4u);
+        float *K = (float *)calloc(msz / 4u, 4u);
+        float *Q1 = (float *)calloc(msz / 4u, 4u);
+        float *Q2 = (float *)calloc(msz / 4u, 4u);
+        float *Qc = (float *)calloc(msz / 4u, 4u);
+        float *Qc1 = (float *)calloc(msz / 4u, 4u);
+        float *fl = (float *)malloc(B * 16u);
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t i = 0u; i < Nm; i++) {
+                double om = T_PI * 2.0 * (1.0 + 0.5 * (double)i);
+                size_t d = ((size_t)b * Nm + i) * Nm + i;
+                M[d] = 1.0f;
+                K[d] = (float)(om * om);
+                Q1[d] = 0.10f;
+                Q2[d] = 1.00f;
+                Qc[d] = 0.50f;
+                Qc1[d] = 0.05f;
+            }
+            fl[b * 4u + 0u] = 20.0f + 1.5f * (float)(b % 20u);
+            fl[b * 4u + 1u] = 1.225f;
+            fl[b * 4u + 2u] = 0.5f;
+            fl[b * 4u + 3u] = 0.0f;
+        }
+        id<MTLBuffer> bM = make_shared_buf(dev, M, msz);
+        id<MTLBuffer> bK = make_shared_buf(dev, K, msz);
+        id<MTLBuffer> bQ1 = make_shared_buf(dev, Q1, msz);
+        id<MTLBuffer> bQ2 = make_shared_buf(dev, Q2, msz);
+        id<MTLBuffer> bQc = make_shared_buf(dev, Qc, msz);
+        id<MTLBuffer> bQc1 = make_shared_buf(dev, Qc1, msz);
+        id<MTLBuffer> bfl = make_shared_buf(dev, fl, B * 16u);
+        id<MTLBuffer> bom = make_shared_buf(dev, NULL, (size_t)B * Nm * 4u);
+        id<MTLBuffer> bdm = make_shared_buf(dev, NULL, (size_t)B * Nm * 4u);
+        id<MTLBuffer> bfo = make_shared_buf(dev, NULL, B * 16u);
+        id<MTLBuffer> com = make_shared_buf(dev, NULL, (size_t)B * Nm * 4u);
+        id<MTLBuffer> cdm = make_shared_buf(dev, NULL, (size_t)B * Nm * 4u);
+        id<MTLBuffer> cfo = make_shared_buf(dev, NULL, B * 16u);
+        bm_aero_flutter_params fp = bm_aero_flutter_params_default(B, Nm);
+        bm_aero_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_aero_flutter_pk_f32(
+                  g_auto, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                  wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                  wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(bom, 0),
+                  wrap_buf(bdm, 0), nb, nb, wrap_buf(bfo, 0), &fp,
+                  &ia) == BM_OK);
+        if (cpu_row) {
+            CHECK(bm_gpu_aero_flutter_pk_f32(
+                      g_cpu, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                      wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                      wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(com, 0),
+                      wrap_buf(cdm, 0), nb, nb, wrap_buf(cfo, 0), &fp,
+                      NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == B);
+            CHECK(memcmp(bom.contents, com.contents,
+                         (size_t)B * Nm * 4u) == 0);
+            CHECK(memcmp(bdm.contents, cdm.contents,
+                         (size_t)B * Nm * 4u) == 0);
+            CHECK(memcmp(bfo.contents, cfo.contents, B * 16u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+        free(M); free(K); free(Q1); free(Q2); free(Qc); free(Qc1); free(fl);
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2736,6 +3016,7 @@ static void run_hw_tests(void)
         CHECK(g_het != NULL && g_auto != NULL && g_cpu != NULL);
         if (g_gpu && g_het && g_auto && g_cpu) {
             test_hw_parity(dev, g_gpu, g_het, g_auto, g_cpu);
+            test_hw_auto_routes(dev, g_auto, g_cpu);
             test_hw_private_matrix(dev, q, g_gpu, g_het, g_auto, g_cpu);
             test_hw_single_cb_chain_and_canaries(dev, q, g_gpu);
             test_hw_hetero_splits_and_recal(dev, q);
