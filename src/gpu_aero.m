@@ -93,6 +93,36 @@ AERO_HIDDEN void bm_aero_cpu_flutter_fill_summary(
 #define AERO_HETERO_SNAP_RATIO 1.25
 #define AERO_HETERO_OH_CAP_NS 80000ull
 
+// AUTO CPU cuts. Every pillar below pays a 110-500 us per-call GPU floor
+// (command-buffer submit plus wait) while the CPU arm solves the same problem in
+// 1-500 us, so AUTO could never reach the CPU and a one-item call cost 46-428x
+// more than it had to. Each cut only replaces the *GPU* arm: the HETERO arm each
+// pillar already had is kept exactly as it was, including its batch threshold,
+// because HETERO beats the CPU on those rows by up to 2.5x (and by 9x on
+// lifting line) - it runs both engines at once.
+//
+// Each value is the largest measured work for which the CPU arm beat the GPU
+// arm. See reports/10wh/10wh-aerogr.md for the sweeps.
+// The bounds are set by behaviour at load ~20, not at load ~4. The CPU arm
+// fans out over the core pool, and at load 20 the pool has nothing free, so a
+// wide fan-out waits: measured at load 20, lifting line (16,256) and bemt
+// (128,4) both went from a 1.6-1.8x CPU win to a 1.2-1.6x CPU loss. Every cut
+// below therefore only covers rows that still win on the CPU at that load.
+#define AERO_AUTO_BL_BATCH_LIMIT 256u    // bl HETERO threshold, unchanged
+#define AERO_AUTO_BL_BATCH 64u           // bl: batch <= this ...
+#define AERO_AUTO_BL_STATIONS 1024u      //     ... while n_stations <= this,
+#define AERO_AUTO_BL_SMALL_BATCH 16u     //     ... or batch <= this at any size
+#define AERO_AUTO_P2D_BATCH_LIMIT 16u    // p2d HETERO threshold, unchanged
+#define AERO_AUTO_P2D_WORK 1024ull       // p2d: batch * n_panels
+#define AERO_AUTO_P2D_PANELS 32u         //      or n_panels <= this
+#define AERO_AUTO_LL_BATCH_LIMIT 32u     // ll HETERO threshold, unchanged
+#define AERO_AUTO_LL_WORK 2048ull        // ll: batch * n_stations
+#define AERO_AUTO_BEMT_BATCH_LIMIT 256u  // bemt HETERO threshold, unchanged
+#define AERO_AUTO_BEMT_WORK 256ull       // bemt: batch * n_stations
+#define AERO_AUTO_FLUT_BATCH_LIMIT 64u   // flutter HETERO threshold, unchanged
+#define AERO_AUTO_FLUT_WORK 262144ull    // flut: batch * n_modes^3
+#define AERO_AUTO_FLUT_MODES 16u         //       or n_modes <= this
+
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) snprintf(msg, sz, "%s", text);
@@ -5247,8 +5277,15 @@ bm_status bm_gpu_aero_panel2d_f32(bm_gpu_aero *ctx, bm_aero_buf nodes_xy,
     }
     bm_aero_mode eff = ctx->mode;
     if (eff == BM_AERO_AUTO) {
-        eff = any_priv ? BM_AERO_GPU
-                       : (params->batch >= 16u ? BM_AERO_HETERO : BM_AERO_GPU);
+        const uint64_t work = (uint64_t)params->batch * params->n_panels;
+        eff = any_priv
+                  ? BM_AERO_GPU
+                  : (params->batch >= AERO_AUTO_P2D_BATCH_LIMIT
+                         ? BM_AERO_HETERO
+                         : ((work <= AERO_AUTO_P2D_WORK ||
+                             params->n_panels <= AERO_AUTO_P2D_PANELS)
+                                ? BM_AERO_CPU
+                                : BM_AERO_GPU));
     }
     if (eff == BM_AERO_CPU) {
         return bm_cpu_aero_panel2d_f32(
@@ -5547,8 +5584,17 @@ bm_status bm_gpu_aero_bl_f32(bm_gpu_aero *ctx, bm_aero_buf s_arc,
     }
     bm_aero_mode eff = ctx->mode;
     if (eff == BM_AERO_AUTO) {
-        eff = any_priv ? BM_AERO_GPU
-                       : (params->batch >= 256u ? BM_AERO_HETERO : BM_AERO_GPU);
+        if (any_priv) {
+            eff = BM_AERO_GPU; // private buffers cannot be split (HETERO)
+        } else if (params->batch >= AERO_AUTO_BL_BATCH_LIMIT) {
+            eff = BM_AERO_HETERO;
+        } else if (params->batch <= AERO_AUTO_BL_BATCH &&
+                   (params->n_stations <= AERO_AUTO_BL_STATIONS ||
+                    params->batch <= AERO_AUTO_BL_SMALL_BATCH)) {
+            eff = BM_AERO_CPU;
+        } else {
+            eff = BM_AERO_GPU;
+        }
     }
     if (eff == BM_AERO_CPU) {
         return bm_cpu_aero_bl_f32(
@@ -5935,8 +5981,13 @@ bm_status bm_gpu_aero_lifting_line_f32(
     }
     bm_aero_mode eff = ctx->mode;
     if (eff == BM_AERO_AUTO) {
-        eff = any_priv ? BM_AERO_GPU
-                       : (params->batch >= 32u ? BM_AERO_HETERO : BM_AERO_GPU);
+        const uint64_t work = (uint64_t)params->batch * params->n_stations;
+        eff = any_priv
+                  ? BM_AERO_GPU
+                  : (params->batch >= AERO_AUTO_LL_BATCH_LIMIT
+                         ? BM_AERO_HETERO
+                         : (work <= AERO_AUTO_LL_WORK ? BM_AERO_CPU
+                                                      : BM_AERO_GPU));
     }
     const float *pa_p = params->n_polar > 0u ? shared_f32_ro(polar_alpha) : NULL;
     const float *pcl_p = params->n_polar > 0u ? shared_f32_ro(polar_cl) : NULL;
@@ -6287,8 +6338,13 @@ bm_status bm_gpu_aero_bemt_f32(bm_gpu_aero *ctx, bm_aero_buf blade,
     }
     bm_aero_mode eff = ctx->mode;
     if (eff == BM_AERO_AUTO) {
-        eff = any_priv ? BM_AERO_GPU
-                       : (params->batch >= 256u ? BM_AERO_HETERO : BM_AERO_GPU);
+        const uint64_t work = (uint64_t)params->batch * params->n_stations;
+        eff = any_priv
+                  ? BM_AERO_GPU
+                  : (params->batch >= AERO_AUTO_BEMT_BATCH_LIMIT
+                         ? BM_AERO_HETERO
+                         : (work <= AERO_AUTO_BEMT_WORK ? BM_AERO_CPU
+                                                        : BM_AERO_GPU));
     }
     if (eff == BM_AERO_CPU) {
         return bm_cpu_aero_bemt_f32(
@@ -6682,8 +6738,15 @@ bm_status bm_gpu_aero_flutter_pk_f32(
     }
     bm_aero_mode eff = ctx->mode;
     if (eff == BM_AERO_AUTO) {
+        const uint64_t nm = params->n_modes;
+        const uint64_t work = (uint64_t)params->batch * nm * nm * nm;
         eff = any_priv ? BM_AERO_GPU
-                       : (params->batch >= 64u ? BM_AERO_HETERO : BM_AERO_GPU);
+                       : (params->batch >= AERO_AUTO_FLUT_BATCH_LIMIT
+                              ? BM_AERO_HETERO
+                              : ((nm <= AERO_AUTO_FLUT_MODES ||
+                                  work <= AERO_AUTO_FLUT_WORK)
+                                     ? BM_AERO_CPU
+                                     : BM_AERO_GPU));
     }
     if (eff == BM_AERO_CPU) {
         return bm_cpu_aero_flutter_pk_f32(
