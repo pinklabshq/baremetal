@@ -1304,6 +1304,66 @@ static void test_hw_parity_and_private(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
 
+    // 3b. mpc_solve AUTO routing. The batch is the only term that decides the arm: 128 items and fewer run
+    // on the CPU with no command buffer at all, larger batches still take the HETERO split. Each row checks
+    // the route through gpu_ns/gpu_items and the bytes against the engine the route names.
+    {
+        const uint32_t rb[3] = {32u, 128u, 256u};
+        const uint32_t rt[3] = {1u, 16u, 4u};
+        const uint32_t rn[3] = {1u, 8u, 3u};
+        const uint32_t rm[3] = {1u, 4u, 2u};
+        const int rarm[3] = {0, 0, 1}; // 0 CPU, 1 HETERO
+        for (int ri = 0; ri < 3; ri++) {
+            const uint32_t bB = rb[ri], bT = rt[ri], bn = rn[ri], bm = rm[ri];
+            id<MTLBuffer> A_s = alloc_shared(dev, bB * bn * bn * 4u);
+            id<MTLBuffer> Bm_s = alloc_shared(dev, bB * bn * bm * 4u);
+            id<MTLBuffer> Q_s = alloc_shared(dev, bB * bn * bn * 4u);
+            id<MTLBuffer> R_s = alloc_shared(dev, bB * bm * bm * 4u);
+            id<MTLBuffer> x0_s = alloc_shared(dev, bB * bn * 4u);
+            id<MTLBuffer> X_a = alloc_shared(dev, bB * (bT + 1u) * bn * 4u);
+            id<MTLBuffer> X_r = alloc_shared(dev, bB * (bT + 1u) * bn * 4u);
+            id<MTLBuffer> U_a = alloc_shared(dev, bB * bT * bm * 4u);
+            id<MTLBuffer> U_r = alloc_shared(dev, bB * bT * bm * 4u);
+            for (uint32_t b = 0u; b < bB; b++) {
+                make_stable_discrete((float *)A_s.contents + b * bn * bn, bn, 0.88, &rng);
+                for (uint32_t i = 0u; i < bn; i++) {
+                    for (uint32_t j = 0u; j < bm; j++) {
+                        ((float *)Bm_s.contents)[b * bn * bm + i * bm + j] =
+                            (i % bm == j) ? 0.5f : (float)((u01(&rng) - 0.5) * 0.2);
+                    }
+                }
+                make_spd((float *)Q_s.contents + b * bn * bn, bn, 1.0, &rng);
+                make_spd((float *)R_s.contents + b * bm * bm, bm, 1.0, &rng);
+                for (uint32_t i = 0u; i < bn; i++) {
+                    ((float *)x0_s.contents)[b * bn + i] = (float)(u01(&rng) - 0.5);
+                }
+            }
+            bm_ctrl_mpc_params mpr = bm_ctrl_mpc_params_default(bB, bT, bn, bm);
+            bm_ctrl_info ia, ir;
+            memset(&ia, 0, sizeof ia);
+            memset(&ir, 0, sizeof ir);
+            CHECK(bm_gpu_ctrl_mpc_solve_f32(ctx_auto, cbuf(A_s, 0), cbuf(Bm_s, 0), cbuf(nil, 0),
+                                            cbuf(Q_s, 0), cbuf(R_s, 0), cbuf(nil, 0), cbuf(nil, 0),
+                                            cbuf(nil, 0), cbuf(nil, 0), cbuf(x0_s, 0), cbuf(nil, 0),
+                                            cbuf(nil, 0), cbuf(nil, 0), cbuf(nil, 0), cbuf(X_a, 0),
+                                            cbuf(U_a, 0), cbuf(nil, 0), cbuf(nil, 0), &mpr, &ia) == BM_OK);
+            if (rarm[ri] == 0) {
+                CHECK(ia.gpu_ns == 0.0);
+                CHECK(ia.gpu_items == 0u && ia.cpu_items == bB);
+                CHECK(bm_gpu_ctrl_mpc_solve_f32(ctx_cpu, cbuf(A_s, 0), cbuf(Bm_s, 0), cbuf(nil, 0),
+                                                cbuf(Q_s, 0), cbuf(R_s, 0), cbuf(nil, 0), cbuf(nil, 0),
+                                                cbuf(nil, 0), cbuf(nil, 0), cbuf(x0_s, 0), cbuf(nil, 0),
+                                                cbuf(nil, 0), cbuf(nil, 0), cbuf(nil, 0), cbuf(X_r, 0),
+                                                cbuf(U_r, 0), cbuf(nil, 0), cbuf(nil, 0), &mpr, &ir) == BM_OK);
+                CHECK(memcmp(X_a.contents, X_r.contents, bB * (bT + 1u) * bn * 4u) == 0);
+                CHECK(memcmp(U_a.contents, U_r.contents, bB * bT * bm * 4u) == 0);
+            } else {
+                CHECK(ia.gpu_ns > 0.0);
+                CHECK(ia.gpu_items > 0u);
+            }
+        }
+    }
+
     // 4. BalRed parity (LD=16 & LD=32, Discrete & Continuous) + private
     {
         const uint32_t B = 8u, n = 20u, p = 4u, q_o = 4u, r = 10u;

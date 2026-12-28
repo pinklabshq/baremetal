@@ -6862,9 +6862,13 @@ bm_status bm_gpu_ctrl_mpc_solve_f32(
 
         bm_ctrl_mode eff = ctx->mode;
         if (eff == BM_CTRL_AUTO) {
+            // The cut used to be B >= 32 with no work term, so a batch of 32 one-step scalar problems went
+            // to a HETERO split whose GPU side is one command buffer and a pool wake. The CPU wins on every
+            // shape with B <= 128 at load 4 and again at load 15; above that the GPU's parallelism starts to
+            // pay and HETERO keeps winning at B >= 512, so only the small batches move.
             if (has_priv) eff = BM_CTRL_GPU;
-            else if (B >= 32u) eff = BM_CTRL_HETERO;
-            else eff = BM_CTRL_CPU;
+            else if (B <= 128u) eff = BM_CTRL_CPU;
+            else eff = BM_CTRL_HETERO;
         }
         if (eff == BM_CTRL_CPU) {
             return bm_cpu_ctrl_mpc_solve_f32(
