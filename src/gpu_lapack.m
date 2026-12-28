@@ -1579,8 +1579,8 @@ bm_status bm_gpu_lapack_strsm(bm_gpu_lapack *eng, bm_lapack_side side,
         }
         [enc endEncoding];
         const uint64_t sig = commit_with_event(eng, cb);
-        st = wait_event_spin(eng, cb, sig);
         pthread_mutex_unlock(&eng->lock);
+        st = wait_event_spin(eng, cb, sig);
         return st;
     }
 }
@@ -1991,8 +1991,8 @@ bm_status bm_gpu_lapack_spotrs(bm_gpu_lapack *eng, bm_lapack_uplo uplo,
             }
             [enc endEncoding];
             const uint64_t sig = commit_with_event(eng, cb);
-            bm_status st = wait_event_spin(eng, cb, sig);
             pthread_mutex_unlock(&eng->lock);
+            bm_status st = wait_event_spin(eng, cb, sig);
             return st;
         }
         bm_status st;
