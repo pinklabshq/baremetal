@@ -6671,9 +6671,16 @@ bm_status bm_gpu_condmat_kpm_f32(
         any_priv) {
         return BM_ERR_ARG;
     }
+    // Cost is one sparse matvec per moment per random vector, so the vector and
+    // site counts alone say nothing: 4096 sites with 64 moments and 32 vectors
+    // is 8.4e6 work units and 343 us on the CPU against 1345 us on the GPU, and
+    // the CPU keeps winning up to that point (1.4x at 16384x64x4) while the GPU
+    // wins from 3.4e7 (1.2x at 16384x256x8, 3.6x at 65536x512x4).
+    const double kpm_work = (double)params->n_sites *
+                            (double)params->n_moments *
+                            (double)params->n_rand_vecs;
     if (ctx->mode == BM_CONDMAT_CPU ||
-        (ctx->mode == BM_CONDMAT_AUTO && !any_priv &&
-         (uint64_t)params->n_sites * params->n_rand_vecs <= 2048ull)) {
+        (ctx->mode == BM_CONDMAT_AUTO && !any_priv && kpm_work <= 1.5e7)) {
         return bm_cpu_condmat_kpm_f32(
             shared_u32_ro(row_ptr_in),
             params->nnz > 0u ? shared_u32_ro(col_idx_in) : NULL,
