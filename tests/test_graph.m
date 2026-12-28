@@ -239,10 +239,59 @@ static void make_chain(uint32_t n, int has_zero_weights, test_csr *out)
     free(edges);
 }
 
+// 4-connected grid plus one random long arc per vertex: the shape whose CPU
+// BFS is slow (3.4 ns per arc) so the GPU wins it by ~9x.
+static void make_grid_shortcuts(uint32_t nx, uint32_t ny, uint64_t seed,
+                                test_csr *out)
+{
+    const uint32_t v = nx * ny;
+    const size_t max_e = 2u * ((size_t)v * 2u + v + 8u);
+    raw_edge *edges = malloc(max_e * sizeof(raw_edge));
+    size_t ne = 0u;
+    uint64_t rng = seed | 1ull;
+    for (uint32_t y = 0u; y < ny; y++) {
+        for (uint32_t x = 0u; x < nx; x++) {
+            uint32_t u = y * nx + x;
+            if (x + 1u < nx) {
+                edges[ne++] = (raw_edge){u, u + 1u, 1.0f};
+                edges[ne++] = (raw_edge){u + 1u, u, 1.0f};
+            }
+            if (y + 1u < ny) {
+                edges[ne++] = (raw_edge){u, u + nx, 1.0f};
+                edges[ne++] = (raw_edge){u + nx, u, 1.0f};
+            }
+            uint32_t t = (uint32_t)(sm64(&rng) % v);
+            if (t != u) {
+                edges[ne++] = (raw_edge){u, t, 1.0f};
+                edges[ne++] = (raw_edge){t, u, 1.0f};
+            }
+        }
+    }
+    csr_from_edges(v, edges, ne, BM_GRAPH_UNDIRECTED | BM_GRAPH_SIMPLE, 1, 0,
+                   out);
+    free(edges);
+}
+
+// Ring: a chain closed on itself, so a 2^21-edge ring has 2^20 vertices and a
+// BFS depth of 2^19 - the long-diameter shape AUTO must never hand to the GPU.
+static void make_ring(uint32_t n, test_csr *out)
+{
+    const size_t max_e = 2u * (size_t)n + 2u;
+    raw_edge *edges = malloc(max_e * sizeof(raw_edge));
+    size_t ne = 0u;
+    for (uint32_t u = 0u; u < n; u++) {
+        uint32_t w = (u + 1u) % n;
+        edges[ne++] = (raw_edge){u, w, 1.0f};
+        edges[ne++] = (raw_edge){w, u, 1.0f};
+    }
+    csr_from_edges(n, edges, ne, BM_GRAPH_UNDIRECTED | BM_GRAPH_SIMPLE, 1, 0,
+                   out);
+    free(edges);
+}
+
 // ---------------------------------------------------------------------------
 // Exact Pure-Double / Reference Solvers
 // ---------------------------------------------------------------------------
-
 static void ref_bfs(const test_csr *g, uint32_t src, int32_t *dist)
 {
     const uint32_t v = g->desc.n_vertices;
@@ -1834,6 +1883,166 @@ static void test_gpu_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     csr_free(&g);
 }
 
+// AUTO must keep BFS on the CPU below the edge cut and hand larger graphs to the
+// GPU, with bit-identical distances either way, and private buffers must still
+// reach the GPU whatever the size.
+static void test_gpu_auto_bfs_cut(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t sizes[2] = {65536u, 262144u};
+    for (int side = 0; side < 2; side++) {
+        test_csr g;
+        make_rmat(sizes[side], 16u, 7711ull + (uint64_t)side, 0, &g);
+        const uint32_t v = g.desc.n_vertices;
+        int32_t *ref = malloc((size_t)v * sizeof(int32_t));
+        CHECK(ref != NULL);
+        if (ref == NULL) {
+            csr_free(&g);
+            continue;
+        }
+        ref_bfs(&g, 0u, ref);
+        bm_gpu_graph *gg = NULL;
+        CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                  BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt, &gg,
+                                  NULL, 0u) == BM_OK);
+        if (gg != NULL) {
+            id<MTLBuffer> db =
+                [dev newBufferWithLength:(size_t)v * sizeof(int32_t)
+                                 options:MTLResourceStorageModeShared];
+            bm_graph_bfs_info bi = {0};
+            CHECK(bm_gpu_graph_bfs(gg, 0u, (__bridge void *)db, NULL, NULL, &bi) ==
+                  BM_OK);
+            // Random graphs at 65536 and 262144 vertices stay on the CPU: the
+            // GPU needs at least 2^20 vertices to amortise its 2-3 ms fixed
+            // cost, whatever the edge count (measured 1.4x-2.2x slower there).
+            CHECK(bi.gpu_ns == 0.0);
+            const int32_t *d = (const int32_t *)db.contents;
+            int bad = 0;
+            for (uint32_t u = 0u; u < v; u++) {
+                if (d[u] != ref[u]) {
+                    bad++;
+                }
+            }
+            if (bad != 0) {
+                fprintf(stderr, "AUTO BFS mismatch at %u edges: %d/%u\n",
+                        g.desc.n_edges, bad, v);
+            }
+            CHECK(bad == 0);
+            bm_gpu_graph_free(gg);
+        }
+        free(ref);
+        csr_free(&g);
+    }
+
+    // Above the edge cut the level count decides: a 2^21-edge ring and a
+    // 2^20-vertex mesh have a diameter in the hundreds of thousands, and the
+    // GPU engine spends one command buffer per 32 levels, so it would take
+    // seconds where the CPU takes milliseconds.
+    for (int side = 0; side < 2; side++) {
+        test_csr g;
+        if (side == 0) {
+            make_ring(1048576u, &g);
+        } else {
+            make_grid3d(1024u, 1024u, 1u, 0, 1, 12ull, &g);
+        }
+        const uint32_t v = g.desc.n_vertices;
+        int32_t *ref = malloc((size_t)v * sizeof(int32_t));
+        CHECK(ref != NULL);
+        if (ref == NULL) {
+            csr_free(&g);
+            continue;
+        }
+        ref_bfs(&g, 0u, ref);
+        bm_gpu_graph *gg = NULL;
+        CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                  BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt, &gg,
+                                  NULL, 0u) == BM_OK);
+        if (gg != NULL) {
+            id<MTLBuffer> db =
+                [dev newBufferWithLength:(size_t)v * sizeof(int32_t)
+                                 options:MTLResourceStorageModeShared];
+            bm_graph_bfs_info bi = {0};
+            CHECK(bm_gpu_graph_bfs(gg, 0u, (__bridge void *)db, NULL, NULL, &bi) ==
+                  BM_OK);
+            CHECK(g.desc.n_edges >= 2097152u);
+            CHECK(bi.gpu_ns == 0.0);
+            const int32_t *d = (const int32_t *)db.contents;
+            int bad = 0;
+            for (uint32_t u = 0u; u < v; u++) {
+                if (d[u] != ref[u]) {
+                    bad++;
+                }
+            }
+            if (bad != 0) {
+                fprintf(stderr, "AUTO BFS long-diameter mismatch: %d/%u\n", bad, v);
+            }
+            CHECK(bad == 0);
+            bm_gpu_graph_free(gg);
+        }
+        free(ref);
+        csr_free(&g);
+    }
+
+    // A 2^20-vertex grid with one long arc per vertex is the shape the GPU
+    // does win: low out-degree, short diameter, and enough arcs.
+    {
+        test_csr g;
+        make_grid_shortcuts(1024u, 1024u, 4242ull, &g);
+        const uint32_t v = g.desc.n_vertices;
+        int32_t *ref = malloc((size_t)v * sizeof(int32_t));
+        CHECK(ref != NULL);
+        if (ref != NULL) {
+            ref_bfs(&g, 0u, ref);
+            bm_gpu_graph *gg = NULL;
+            CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                      BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt,
+                                      &gg, NULL, 0u) == BM_OK);
+            if (gg != NULL) {
+                id<MTLBuffer> db =
+                    [dev newBufferWithLength:(size_t)v * sizeof(int32_t)
+                                     options:MTLResourceStorageModeShared];
+                bm_graph_bfs_info bi = {0};
+                CHECK(bm_gpu_graph_bfs(gg, 0u, (__bridge void *)db, NULL, NULL,
+                                       &bi) == BM_OK);
+                CHECK(bi.gpu_ns > 0.0);
+                const int32_t *d = (const int32_t *)db.contents;
+                int bad = 0;
+                for (uint32_t u = 0u; u < v; u++) {
+                    if (d[u] != ref[u]) {
+                        bad++;
+                    }
+                }
+                if (bad != 0) {
+                    fprintf(stderr, "AUTO BFS grid-with-shortcuts mismatch: %d/%u\n",
+                            bad, v);
+                }
+                CHECK(bad == 0);
+                bm_gpu_graph_free(gg);
+            }
+            free(ref);
+        }
+        csr_free(&g);
+    }
+
+    // A private distance buffer is the GPU's whatever the graph size.
+    test_csr sm;
+    make_rmat(4096u, 16u, 9911ull, 0, &sm);
+    bm_gpu_graph *gg = NULL;
+    CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_GRAPH_AUTO, &sm.desc, sm.rp, sm.ci, sm.wt, &gg,
+                              NULL, 0u) == BM_OK);
+    if (gg != NULL) {
+        id<MTLBuffer> pd =
+            [dev newBufferWithLength:(size_t)sm.desc.n_vertices * sizeof(int32_t)
+                             options:MTLResourceStorageModePrivate];
+        bm_graph_bfs_info bi = {0};
+        CHECK(bm_gpu_graph_bfs(gg, 0u, (__bridge void *)pd, NULL, NULL, &bi) ==
+              BM_OK);
+        CHECK(bi.gpu_ns > 0.0);
+        bm_gpu_graph_free(gg);
+    }
+    csr_free(&sm);
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -1850,6 +2059,7 @@ static void run_hw_tests(void)
         }
 
         test_gpu_topologies_and_hetero(dev, q);
+        test_gpu_auto_bfs_cut(dev, q);
         test_gpu_encode_canaries(dev, q);
         test_gpu_private_matrix(dev, q);
         test_gpu_tsan_stress(dev, q);

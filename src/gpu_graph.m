@@ -87,6 +87,46 @@ __attribute__((visibility("hidden"))) void bm_cpu_graph_triangles_slice(
 #define GRAPH_HETERO_MAX_FRAC 0.92
 #define GRAPH_DEFAULT_PR_BATCH_K 20u
 #define GRAPH_DEFAULT_BFS_BATCH_K 32u
+// AUTO mode keeps BFS on the NEON CPU below this many CSR edges: the GPU only
+// amortises a dispatch once the frontier no longer fits the caches. Measured on
+// M4 Pro with 16 out-edges per vertex, the CPU is 2.10x faster at 1.31M edges
+// and 1.55x at 1.57M, the two are level at 2.10M, and the GPU is 1.61x faster
+// at 3.15M, 2.44x at 4.19M and 11.7x at 33.6M. Above the cut the edge count
+// alone is not enough: see the shape probe below.
+#define GRAPH_AUTO_BFS_GPU_MIN 2097152u
+// The GPU engine runs a fixed number of BFS levels per command buffer and scans
+// the whole vertex range once per level, so its cost tracks levels * V while
+// the NEON engine's tracks E. Above the edge cut AUTO therefore also asks how
+// many levels the search will take: the arc-span sample below needs 256 rows,
+// and the level probe walks at most this many arcs.
+#define GRAPH_AUTO_SPAN_ROWS 256u
+#define GRAPH_AUTO_SPAN_ARCS 8u
+#define GRAPH_AUTO_PROBE_ARCS 4096u
+#define GRAPH_AUTO_PROBE_LEVELS 64u
+// Levels the GPU can afford per unit of E/V. From the same sweep: a
+// 4-connected grid (E/V 4, 1024 levels at V=1M) is 12x slower on the GPU, a
+// 16-layer graph (E/V 2, 16 levels) is 3.0x-17x faster there, and the random,
+// BA and RMAT graphs (E/V 8-32, 4-7 levels) are 1.6x-12x faster there.
+#define GRAPH_AUTO_LEVELS_PER_EV 16.0
+// The GPU keeps a frontier vertex's whole row on one thread, so a graph with
+// high out-degree hubs loses there: a star (max out-degree V-1) runs 158x
+// slower on the GPU, a BA graph (max 2283-4621) 1.5x-2.6x slower, while every
+// shape the GPU wins on here has max out-degree <= 56.
+#define GRAPH_AUTO_BFS_MAX_DEG 512u
+// Below this vertex count no measured row favours the GPU: its fixed per-call
+// cost is 2-3 ms, which only the largest graphs amortise.
+#define GRAPH_AUTO_BFS_GPU_MIN_V 1048576u
+// Edge count at which the GPU's fixed cost is amortised at GRAPH_AUTO_BFS_GPU_MIN_V,
+// as the product E*V (the crossover moves down as V grows because the CPU's
+// per-arc cost does): 25165824 arcs at V=1048576. Measured either side of it at
+// V=1M: 16777094 arcs 1.4x-2.2x faster on the CPU, 33553906 arcs 1.5x faster
+// on the GPU.
+#define GRAPH_AUTO_BFS_CROSS (25165824ull * 1048576ull)
+// Narrow rows (max out-degree <= 16, the grid profile) with this many arcs are
+// 9x faster on the GPU even below the crossover: a 1M-vertex grid with one long
+// shortcut per vertex costs the CPU 3.4 ns per arc against the GPU's 0.37 ns.
+#define GRAPH_AUTO_BFS_NARROW_DEG 16u
+#define GRAPH_AUTO_BFS_NARROW_ARCS 4194304u
 #define GRAPH_DEFAULT_SSSP_BATCH_K 64u
 #define GRAPH_DEFAULT_CC_BATCH_K 16u
 
@@ -1966,8 +2006,207 @@ struct bm_gpu_graph {
     graph_hetero_state hetero[GRAPH_OP_COUNT];
     uint32_t hetero_cpu_threads;
 
+    // Lazily probed AUTO shape verdict, cached as
+    // (gpu_ok << 33) | (1 << 32) | source so a graph pays for the probe once.
+    _Atomic uint64_t auto_bfs_shape;
+    _Atomic uint64_t auto_cc_shape;
+
     pthread_mutex_t lock;
 };
+
+// Fraction of the vertex range that an arc covers on average: 256 rows spread
+// over the range, up to 8 arcs each, mean |to - from| divided by V. Measured on
+// M4 Pro: paths, rings, 4- and 8-connected grids, grids with a few long
+// shortcuts and clique chains stay at 0.0000-0.0075, while Erdos-Renyi, BA and
+// RMAT graphs sit at 0.33-0.40 and a star at 0.50.
+static double graph_auto_arc_span(const bm_cpu_graph_view *view)
+{
+    if (view->v == 0u || view->e == 0u || view->row_ptr == NULL ||
+        view->col_idx == NULL) {
+        return 1.0;
+    }
+    uint64_t sum = 0u, n = 0u;
+    for (uint32_t r = 0u; r < GRAPH_AUTO_SPAN_ROWS; r++) {
+        uint32_t u = (uint32_t)((uint64_t)r * (uint64_t)view->v /
+                                (uint64_t)GRAPH_AUTO_SPAN_ROWS);
+        if (u >= view->v) {
+            u = view->v - 1u;
+        }
+        const uint32_t s = view->row_ptr[u], t = view->row_ptr[u + 1u];
+        const uint32_t deg = t - s;
+        if (deg == 0u) {
+            continue;
+        }
+        const uint32_t step = (deg > GRAPH_AUTO_SPAN_ARCS) ? (deg / GRAPH_AUTO_SPAN_ARCS) : 1u;
+        for (uint32_t i = s; i < t; i += step) {
+            const uint32_t c = view->col_idx[i];
+            sum += (uint64_t)((c > u) ? (c - u) : (u - c));
+            n++;
+        }
+    }
+    if (n == 0u) {
+        return 0.0;
+    }
+    return (double)sum / ((double)n * (double)view->v);
+}
+
+// Estimated number of BFS levels from `source`, from a bounded breadth-first
+// walk that spends at most GRAPH_AUTO_PROBE_ARCS arcs: the count is exact when
+// the walk finished inside its caps, extrapolated from the growth of the last
+// two complete levels when the frontier was still exploding, and V (never
+// worth the GPU) when the frontier crawls.
+static double graph_auto_level_est(const bm_cpu_graph_view *view, uint32_t source)
+{
+    const uint32_t v = view->v;
+    if (v == 0u || source >= v || view->row_ptr == NULL || view->col_idx == NULL) {
+        return (double)v;
+    }
+    const size_t words = ((size_t)v + 63u) / 64u;
+    uint64_t *vis = (uint64_t *)calloc(words + 1u, sizeof(uint64_t));
+    uint32_t *cur = (uint32_t *)malloc(sizeof(uint32_t) * (GRAPH_AUTO_PROBE_ARCS + 2u));
+    uint32_t *nxt = (uint32_t *)malloc(sizeof(uint32_t) * (GRAPH_AUTO_PROBE_ARCS + 2u));
+    if (vis == NULL || cur == NULL || nxt == NULL) {
+        free(vis);
+        free(cur);
+        free(nxt);
+        return (double)v;
+    }
+    cur[0] = source;
+    vis[source >> 6] |= 1ull << (source & 63u);
+    uint32_t f = 1u, levels = 0u, work = 0u, total = 1u;
+    uint32_t f_last = 0u, f_prev_complete = 0u, complete = 0u;
+    int sat = 0, done = 0;
+    while (f > 0u && levels < GRAPH_AUTO_PROBE_LEVELS && work < GRAPH_AUTO_PROBE_ARCS) {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < f; i++) {
+            const uint32_t u = cur[i];
+            const uint32_t s = view->row_ptr[u], t = view->row_ptr[u + 1u];
+            for (uint32_t j = s; j < t; j++) {
+                if (work >= GRAPH_AUTO_PROBE_ARCS) {
+                    sat = 1;
+                    break;
+                }
+                work++;
+                const uint32_t c = view->col_idx[j];
+                const uint64_t bit = 1ull << (c & 63u);
+                if ((vis[c >> 6] & bit) != 0ull) {
+                    continue;
+                }
+                vis[c >> 6] |= bit;
+                nxt[n++] = c;
+            }
+            if (sat != 0) {
+                break;
+            }
+        }
+        if (n == 0u && sat == 0) {
+            done = 1;
+            levels++;
+            break;
+        }
+        levels++;
+        if (sat == 0) {
+            f_prev_complete = f_last;
+            f_last = n;
+            complete++;
+        }
+        f = n;
+        total += n;
+        uint32_t *tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+        if (sat != 0) {
+            break;
+        }
+    }
+    free(vis);
+    free(cur);
+    free(nxt);
+
+    double fl, growth;
+    if (complete >= 2u) {
+        fl = (double)f_last;
+        growth = (double)f_last / (double)f_prev_complete;
+    } else if (complete == 1u) {
+        fl = (double)f_last;
+        growth = (double)f_last; // the source itself is a frontier of one
+    } else {
+        fl = (double)GRAPH_AUTO_PROBE_ARCS; // first level hit the budget: hub
+        growth = (double)GRAPH_AUTO_PROBE_ARCS;
+    }
+    if (done != 0) {
+        return (double)levels;
+    }
+    if (levels >= GRAPH_AUTO_PROBE_LEVELS || growth < 2.0) {
+        return (double)v;
+    }
+    const double rem = (double)((v > total) ? (v - total) : 0u) / fl;
+    double est = (double)complete + 1.0 + log(rem > 1.0 ? rem : 1.0) / log(growth);
+    if (est > (double)v) {
+        est = (double)v;
+    }
+    return est;
+}
+
+// Highest out-degree in the graph: one sequential pass over the degree array
+// the CPU plan already holds.
+static uint32_t graph_auto_max_deg(const bm_cpu_graph_view *view)
+{
+    if (view->out_deg == NULL) {
+        return 0u;
+    }
+    uint32_t md = 0u;
+    for (uint32_t u = 0u; u < view->v; u++) {
+        const uint32_t d = view->out_deg[u];
+        if (d > md) {
+            md = d;
+        }
+    }
+    return md;
+}
+
+// AUTO BFS: the CPU below the edge cut, and above it the GPU only for graphs
+// whose arcs jump across the vertex range, whose search finishes in few levels,
+// whose out-degrees stay low, and whose size amortises the GPU's fixed cost.
+static int graph_auto_bfs_wants_gpu(const bm_cpu_graph_view *view, uint32_t source)
+{
+    if (view->e < GRAPH_AUTO_BFS_GPU_MIN || view->v < GRAPH_AUTO_BFS_GPU_MIN_V) {
+        return 0;
+    }
+    if (graph_auto_arc_span(view) * 16.0 <= 1.0) {
+        return 0;
+    }
+    const uint32_t md = graph_auto_max_deg(view);
+    if (md > GRAPH_AUTO_BFS_MAX_DEG) {
+        return 0;
+    }
+    const double levels = graph_auto_level_est(view, source);
+    const double budget =
+        GRAPH_AUTO_LEVELS_PER_EV * ((double)view->e / (double)view->v);
+    if (levels > budget) {
+        return 0;
+    }
+    if ((uint64_t)view->e * (uint64_t)view->v >= GRAPH_AUTO_BFS_CROSS) {
+        return 1;
+    }
+    return (md <= GRAPH_AUTO_BFS_NARROW_DEG &&
+            view->e >= GRAPH_AUTO_BFS_NARROW_ARCS)
+               ? 1
+               : 0;
+}
+
+static int graph_auto_bfs_gpu_ok(bm_gpu_graph *g, uint32_t source)
+{
+    const uint64_t cached = atomic_load_explicit(&g->auto_bfs_shape, memory_order_relaxed);
+    if ((cached & (1ull << 32)) != 0ull && (uint32_t)cached == source) {
+        return (int)((cached >> 33) & 1ull);
+    }
+    const int ok = graph_auto_bfs_wants_gpu(&g->view, source);
+    atomic_store_explicit(&g->auto_bfs_shape,
+                          ((ok ? 1ull : 0ull) << 33) | (1ull << 32) | (uint64_t)source,
+                          memory_order_relaxed);
+    return ok;
+}
 
 static uint32_t detect_hetero_cpu_threads(void)
 {
@@ -3740,7 +3979,8 @@ bm_status bm_gpu_graph_bfs(bm_gpu_graph *g, uint32_t source, void *dist_buf,
 
         bm_graph_mode run = g->mode;
         if (run == BM_GRAPH_AUTO) {
-            run = any_priv ? BM_GRAPH_GPU : BM_GRAPH_CPU;
+            run = (any_priv || graph_auto_bfs_gpu_ok(g, source)) ? BM_GRAPH_GPU
+                                                                : BM_GRAPH_CPU;
         }
         if (run == BM_GRAPH_CPU) {
             return bm_cpu_graph_bfs(g->cpu, source, (int32_t *)db.contents,
