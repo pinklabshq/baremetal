@@ -210,6 +210,14 @@ typedef struct gpu_wave_params {
     float damping;
 } gpu_wave_params;
 
+// Mirrors struct gpu_pad_x_params in the Metal source.
+typedef struct gpu_pad_x_p {
+    uint32_t dx;
+    uint32_t dy;
+    uint32_t dz;
+    uint32_t dxp;
+} gpu_pad_x_p;
+
 typedef struct gpu_sep_params {
     uint32_t channels;
     uint32_t dz;
@@ -2283,6 +2291,129 @@ static NSString *grid3d_vol_metal_source(void)
         "        prev1 = curr1; curr1 = next1;\n"
         "    }\n"
         "}\n"
+        "kernel void wave_step1_o2_f4p(\n"
+        "    device const float *u_prev [[buffer(0)]],\n"
+        "    device const float *u_curr [[buffer(1)]],\n"
+        "    device float *out_curr [[buffer(2)]],\n"
+        "    device float *out_prev [[buffer(3)]],\n"
+        "    constant gpu_wave_params &p [[buffer(4)]],\n"
+        "    uint3 tgid [[threadgroup_position_in_grid]],\n"
+        "    ushort3 lid [[thread_position_in_threadgroup]])\n"
+        "{\n"
+        "    uint tx = lid.x, ty = lid.y;\n"
+        "    uint dx = p.dx, dy = p.dy, dz = p.dz;\n"
+        "    // Padded twin of wave_step1_o2_f4: dx was rounded up to a multiple of 4\n"
+        "    // so this kernel could run, and pad0 carries the caller's real dx. The\n"
+        "    // columns past it are held at zero every step, because the last real\n"
+        "    // column takes its right neighbour from them and BC_ZERO needs a zero\n"
+        "    // there. Keeping this in its own kernel leaves the aligned path exactly\n"
+        "    // as it was.\n"
+        "    uint dxr = (p.pad0 != 0u) ? p.pad0 : dx;\n"
+        "    uint dx4 = dx >> 2;\n"
+        "    uint gx4 = tgid.x * 32u + tx;\n"
+        "    uint gy0 = tgid.y * 16u + ty * 2u;\n"
+        "    uint gy1 = gy0 + 1u;\n"
+        "    uint z0 = p.z_start + tgid.z * p.z_chunk;\n"
+        "    uint z1 = min(z0 + p.z_chunk, p.z_end);\n"
+        "    if (z0 >= z1) return;\n"
+        "    device const float4 *up4 = (device const float4 *)u_prev;\n"
+        "    device const float4 *uc4 = (device const float4 *)u_curr;\n"
+        "    device float4 *oc4 = (device float4 *)out_curr;\n"
+        "    device float4 *op4 = (device float4 *)out_prev;\n"
+        "    ulong plane = ulong(dy) * dx;\n"
+        "    ulong plane4 = ulong(dy) * dx4;\n"
+        "    float c2 = p.c2, w0 = 2.0f - 6.0f * c2;\n"
+        "    uint wr_prev = p.write_prev;\n"
+        "    bool in_x = (gx4 < dx4);\n"
+        "    bool in_y0 = (in_x && gy0 < dy), in_y1 = (in_x && gy1 < dy);\n"
+        "\n"
+        "    float4 prev0 = (in_y0 && z0 > 0u) ? uc4[ulong(z0 - 1u) * plane4 + ulong(gy0) * dx4 + gx4] : float4(0.0f);\n"
+        "    float4 prev1 = (in_y1 && z0 > 0u) ? uc4[ulong(z0 - 1u) * plane4 + ulong(gy1) * dx4 + gx4] : float4(0.0f);\n"
+        "    float4 curr0 = in_y0 ? uc4[ulong(z0) * plane4 + ulong(gy0) * dx4 + gx4] : float4(0.0f);\n"
+        "    float4 curr1 = in_y1 ? uc4[ulong(z0) * plane4 + ulong(gy1) * dx4 + gx4] : float4(0.0f);\n"
+        "\n"
+        "    for (uint z = z0; z < z1; z++) {\n"
+        "        uint zp = z + 1u;\n"
+        "        float4 next0 = (in_y0 && zp < dz) ? uc4[ulong(zp) * plane4 + ulong(gy0) * dx4 + gx4] : float4(0.0f);\n"
+        "        float4 next1 = (in_y1 && zp < dz) ? uc4[ulong(zp) * plane4 + ulong(gy1) * dx4 + gx4] : float4(0.0f);\n"
+        "        float l0 = simd_shuffle_up(curr0.w, 1);\n"
+        "        float r0 = simd_shuffle_down(curr0.x, 1);\n"
+        "        float l1 = simd_shuffle_up(curr1.w, 1);\n"
+        "        float r1 = simd_shuffle_down(curr1.x, 1);\n"
+        "        if (in_y0) {\n"
+        "            if (tx == 0u) l0 = (gx4 > 0u) ? u_curr[ulong(z) * plane + ulong(gy0) * dx + gx4 * 4u - 1u] : 0.0f;\n"
+        "            if (tx == 31u || gx4 + 1u == dx4) r0 = (gx4 + 1u < dx4) ? u_curr[ulong(z) * plane + ulong(gy0) * dx + (gx4 + 1u) * 4u] : 0.0f;\n"
+        "            float4 ym0 = (gy0 > 0u) ? uc4[ulong(z) * plane4 + ulong(gy0 - 1u) * dx4 + gx4] : float4(0.0f);\n"
+        "            float4 xm0 = float4(l0, curr0.x, curr0.y, curr0.z);\n"
+        "            float4 xp0 = float4(curr0.y, curr0.z, curr0.w, r0);\n"
+        "            ulong oidx = ulong(z) * plane4 + ulong(gy0) * dx4 + gx4;\n"
+        "            float4 a0 = fma(c2, (xm0 + xp0) + (ym0 + curr1) + (prev0 + next0), fma(w0, curr0, -up4[oidx]));\n"
+        "            if (dxr < dx) {\n"
+        "                const uint b0 = gx4 * 4u;\n"
+        "                if (b0 >= dxr) a0.x = 0.0f;\n"
+        "                if (b0 + 1u >= dxr) a0.y = 0.0f;\n"
+        "                if (b0 + 2u >= dxr) a0.z = 0.0f;\n"
+        "                if (b0 + 3u >= dxr) a0.w = 0.0f;\n"
+        "            }\n"
+
+        "            oc4[oidx] = a0;\n"
+        "            if (wr_prev != 0u) op4[oidx] = curr0;\n"
+        "        }\n"
+        "        if (in_y1) {\n"
+        "            if (tx == 0u) l1 = (gx4 > 0u) ? u_curr[ulong(z) * plane + ulong(gy1) * dx + gx4 * 4u - 1u] : 0.0f;\n"
+        "            if (tx == 31u || gx4 + 1u == dx4) r1 = (gx4 + 1u < dx4) ? u_curr[ulong(z) * plane + ulong(gy1) * dx + (gx4 + 1u) * 4u] : 0.0f;\n"
+        "            float4 yp1 = (gy1 + 1u < dy) ? uc4[ulong(z) * plane4 + ulong(gy1 + 1u) * dx4 + gx4] : float4(0.0f);\n"
+        "            float4 xm1 = float4(l1, curr1.x, curr1.y, curr1.z);\n"
+        "            float4 xp1 = float4(curr1.y, curr1.z, curr1.w, r1);\n"
+        "            ulong oidx = ulong(z) * plane4 + ulong(gy1) * dx4 + gx4;\n"
+        "            float4 a1 = fma(c2, (xm1 + xp1) + (curr0 + yp1) + (prev1 + next1), fma(w0, curr1, -up4[oidx]));\n"
+        "            if (dxr < dx) {\n"
+        "                const uint b1 = gx4 * 4u;\n"
+        "                if (b1 >= dxr) a1.x = 0.0f;\n"
+        "                if (b1 + 1u >= dxr) a1.y = 0.0f;\n"
+        "                if (b1 + 2u >= dxr) a1.z = 0.0f;\n"
+        "                if (b1 + 3u >= dxr) a1.w = 0.0f;\n"
+        "            }\n"
+
+        "            oc4[oidx] = a1;\n"
+        "            if (wr_prev != 0u) op4[oidx] = curr1;\n"
+        "        }\n"
+        "        prev0 = curr0; curr0 = next0;\n"
+        "        prev1 = curr1; curr1 = next1;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "\n"
+        "// Row-strided copies between the caller's [dz][dy][dx] grid and the\n"
+        "// [dz][dy][dxp] grid the float4 step kernels need. Only used for BC_ZERO\n"
+        "// wave runs, where the extra columns are zeros on both sides.\n"
+        "struct gpu_pad_x_params {\n"
+        "    uint dx, dy, dz, dxp;\n"
+        "};\n"
+        "\n"
+        "kernel void wave_pad_x_in(\n"
+        "    device const float *src [[buffer(0)]],\n"
+        "    device float *dst [[buffer(1)]],\n"
+        "    constant gpu_pad_x_params &p [[buffer(2)]],\n"
+        "    uint3 gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    if (gid.y >= p.dy || gid.z >= p.dz || gid.x >= p.dxp) return;\n"
+        "    const ulong rowo = ((ulong)gid.z * p.dy + gid.y) * p.dxp + gid.x;\n"
+        "    dst[rowo] = (gid.x < p.dx)\n"
+        "                    ? src[((ulong)gid.z * p.dy + gid.y) * p.dx + gid.x]\n"
+        "                    : 0.0f;\n"
+        "}\n"
+        "\n"
+        "kernel void wave_pad_x_out(\n"
+        "    device const float *src [[buffer(0)]],\n"
+        "    device float *dst [[buffer(1)]],\n"
+        "    constant gpu_pad_x_params &p [[buffer(2)]],\n"
+        "    uint3 gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    if (gid.y >= p.dy || gid.z >= p.dz || gid.x >= p.dx) return;\n"
+        "    dst[((ulong)gid.z * p.dy + gid.y) * p.dx + gid.x] =\n"
+        "        src[((ulong)gid.z * p.dy + gid.y) * p.dxp + gid.x];\n"
+        "}\n"
         "\n"
         "// -------------------------------------------------------------------\n"
         "// 5. Fused XY-Plane + Coalesced Z-Streaming 3D Separable Conv\n"
@@ -2696,6 +2827,9 @@ typedef struct grid3d_gpu_cache {
     id<MTLComputePipelineState> wave_tb4_zero;
     id<MTLComputePipelineState> wave_step1;
     id<MTLComputePipelineState> wave_step1_o2_f4;
+    id<MTLComputePipelineState> wave_step1_o2_f4p;
+    id<MTLComputePipelineState> wave_pad_x_in;
+    id<MTLComputePipelineState> wave_pad_x_out;
     id<MTLComputePipelineState> sep_conv_xy;
     id<MTLComputePipelineState> sep_conv_z;
     id<MTLComputePipelineState> dw_conv3d_k3;
@@ -2738,6 +2872,9 @@ static void clear_grid3d_cache(grid3d_gpu_cache *node)
     node->wave_tb4_zero = nil;
     node->wave_step1 = nil;
     node->wave_step1_o2_f4 = nil;
+    node->wave_step1_o2_f4p = nil;
+    node->wave_pad_x_in = nil;
+    node->wave_pad_x_out = nil;
     node->sep_conv_xy = nil;
     node->sep_conv_z = nil;
     node->dw_conv3d_k3 = nil;
@@ -2878,6 +3015,9 @@ static grid3d_gpu_cache *get_grid3d_cache(id<MTLDevice> dev, char *msg,
     LOAD_VOL_PSO(wave_tb4_zero, "wave_tb4_zero");
     LOAD_VOL_PSO(wave_step1, "wave_step1");
     LOAD_VOL_PSO(wave_step1_o2_f4, "wave_step1_o2_f4");
+    LOAD_VOL_PSO(wave_step1_o2_f4p, "wave_step1_o2_f4p");
+    LOAD_VOL_PSO(wave_pad_x_in, "wave_pad_x_in");
+    LOAD_VOL_PSO(wave_pad_x_out, "wave_pad_x_out");
     LOAD_VOL_PSO(sep_conv_xy, "sep_conv_xy");
     LOAD_VOL_PSO(sep_conv_z, "sep_conv_z");
     LOAD_VOL_PSO(dw_conv3d_k3, "dw_conv3d_k3");
@@ -3069,6 +3209,11 @@ struct bm_gpu_grid3d {
     grid3d_gpu_cache *cache;
     BmGrid3dScratch *exec_scratch;
     BmGrid3dScratchPool *encode_pool;
+
+    // Padded [dz][dy][dxp] state for the BC_ZERO wave route. The float4 step
+    // kernel needs dx % 4 == 0, so an odd dx run is copied in once, stepped on
+    // the padded grid and copied back. Slots: up, curr, out_curr, out_prev.
+    id<MTLBuffer> wave_pad_buf[4];
 
     id<MTLBuffer> dummy_buf;      // 64B private placeholder for NULL optional slots
     id<MTLBuffer> hetero_shared0; // Shared unified intermediate 0
@@ -3407,6 +3552,9 @@ void bm_gpu_grid3d_free(bm_gpu_grid3d *eng)
         eng->event = nil;
         eng->exec_scratch = nil;
         eng->encode_pool = nil;
+        for (int i = 0; i < 4; i++) {
+            eng->wave_pad_buf[i] = nil;
+        }
         eng->dummy_buf = nil;
         eng->hetero_shared0 = nil;
         eng->hetero_shared1 = nil;
@@ -4065,11 +4213,51 @@ static inline int wave_want_tb4(const bm_grid3d_wave_desc *desc,
     return 1;
 }
 
+// Padding dx up to a multiple of 4 is what lets a BC_ZERO ORDER2 undamped run
+// use the float4 single-step wave kernel; without it those dimensions drop to
+// the scalar temporal-blocking tile kernel, which costs 1.7-3.2x across a whole
+// run. CLAMP and PERIODIC cannot be padded, because their extra columns would
+// need the clamped or wrapped value rather than zero, and a padded grid that
+// leaves the SLC-resident regime is no faster than the TB=4 route it already
+// takes, so both keep the unpadded path.
+static inline uint32_t wave_pad_dx(const bm_grid3d_wave_desc *desc)
+{
+    if (desc->order != BM_GRID3D_WAVE_ORDER2 ||
+        desc->bc != BM_GRID3D_BC_ZERO || desc->damping != 0.0f ||
+        desc->pml_width != 0u || desc->dx < 8u || desc->dy < 8u ||
+        desc->dz < 8u || (desc->dx & 3u) == 0u) {
+        return 0u;
+    }
+    const uint32_t dxp = desc->dx + ((4u - (desc->dx & 3u)) & 3u);
+    if ((uint64_t)desc->dz * desc->dy * dxp > 4194304u) {
+        return 0u;
+    }
+    return dxp;
+}
+
+static bm_status ensure_wave_pad_locked(bm_gpu_grid3d *eng, size_t bytes,
+                                        int need_op)
+{
+    const int n = need_op ? 4 : 3;
+    for (int i = 0; i < n; i++) {
+        if (eng->wave_pad_buf[i] == nil || eng->wave_pad_buf[i].length < bytes) {
+            eng->wave_pad_buf[i] =
+                [eng->dev newBufferWithLength:bytes
+                                      options:MTLResourceStorageModePrivate];
+            if (eng->wave_pad_buf[i] == nil) {
+                return BM_ERR_METAL;
+            }
+        }
+    }
+    return BM_OK;
+}
+
 static bm_status encode_wave_steps_internal(
     const bm_gpu_grid3d *eng, id<MTLCommandBuffer> cb, BmGrid3dScratch *sc,
     const bm_grid3d_wave_desc *desc, id<MTLBuffer> up_b, size_t up_off,
     id<MTLBuffer> uc_b, size_t uc_off, id<MTLBuffer> oc_b, size_t oc_off,
-    id<MTLBuffer> op_b, size_t op_off, uint32_t z_start, uint32_t z_end)
+    id<MTLBuffer> op_b, size_t op_off, uint32_t z_start, uint32_t z_end,
+    uint32_t dx_real)
 {
     const grid3d_gpu_cache *c = eng->cache;
     int allow_tb4 =
@@ -4132,7 +4320,7 @@ static bm_status encode_wave_steps_internal(
             gpu_wave_params wp = {
                 desc->dz, desc->dy, desc->dx, (uint32_t)desc->bc, z_start,
                 z_end, cz4, (uint32_t)desc->order, desc->pml_width, wr_prev,
-                4u, 0u, desc->c2, desc->damping,
+                4u, dx_real, desc->c2, desc->damping,
             };
             id<MTLComputePipelineState> wpso =
                 (desc->bc == BM_GRID3D_BC_ZERO && desc->damping == 0.0f &&
@@ -4190,10 +4378,12 @@ static bm_status encode_wave_steps_internal(
             gpu_wave_params wp = {
                 desc->dz, desc->dy, desc->dx, (uint32_t)desc->bc, z_start,
                 z_end, cz1_use, (uint32_t)desc->order, desc->pml_width, wr_prev,
-                1u, 0u, desc->c2, desc->damping,
+                1u, dx_real, desc->c2, desc->damping,
             };
-            [enc setComputePipelineState:(use_s1_f4 ? c->wave_step1_o2_f4
-                                                    : c->wave_step1)];
+            [enc setComputePipelineState:
+                     (use_s1_f4 ? (dx_real != 0u ? c->wave_step1_o2_f4p
+                                                 : c->wave_step1_o2_f4)
+                                : c->wave_step1)];
             [enc setBuffer:cur_p offset:cur_p_off atIndex:0];
             [enc setBuffer:cur_c offset:cur_c_off atIndex:1];
             [enc setBuffer:dst_c offset:dst_c_off atIndex:2];
@@ -4754,7 +4944,7 @@ bm_status bm_gpu_grid3d_wave_steps_encode(
                 u_prev_off, (__bridge id<MTLBuffer>)u_curr_buf, u_curr_off,
                 (__bridge id<MTLBuffer>)u_out_curr_buf, u_out_curr_off,
                 (__bridge id<MTLBuffer>)u_out_prev_buf, u_out_prev_off, 0u,
-                desc->dz);
+                desc->dz, 0u);
         }
         size_t b2 = (np >= 3u) ? bytes : 0u;
         size_t b3 = (allow_tb4 && (desc->n_steps / 4u) >= 2u && np >= 3u)
@@ -4772,7 +4962,7 @@ bm_status bm_gpu_grid3d_wave_steps_encode(
             (__bridge id<MTLBuffer>)u_curr_buf, u_curr_off,
             (__bridge id<MTLBuffer>)u_out_curr_buf, u_out_curr_off,
             (__bridge id<MTLBuffer>)u_out_prev_buf, u_out_prev_off, 0u,
-            desc->dz);
+            desc->dz, 0u);
         if (st == BM_OK) {
             uint64_t next_sig = sc.doneSig + 1u;
             sc.doneSig = next_sig;
@@ -5554,6 +5744,88 @@ bm_status bm_gpu_grid3d_wave_steps(bm_gpu_grid3d *eng,
 
         pthread_mutex_lock(&eng->lock);
         if (eff == BM_GRID3D_GPU) {
+            const uint32_t dxp = wave_pad_dx(desc);
+            if (dxp != 0u) {
+                bm_grid3d_wave_desc pd = *desc;
+                pd.dx = dxp;
+                const size_t pbytes =
+                    (size_t)pd.dz * pd.dy * dxp * sizeof(float);
+                const int need_op = (op != nil);
+                st = ensure_wave_pad_locked(eng, pbytes, need_op);
+                if (st == BM_OK) {
+                    st = ensure_exec_scratch_locked(
+                        eng, pbytes, pbytes, pd.n_steps >= 3u ? pbytes : 0u, 0u,
+                        0u);
+                }
+                id<MTLCommandBuffer> pcb =
+                    (st == BM_OK) ? [eng->queue commandBuffer] : nil;
+                if (st == BM_OK && pcb == nil) {
+                    st = BM_ERR_METAL;
+                }
+                if (st == BM_OK) {
+                    gpu_pad_x_p pp = {desc->dx, desc->dy, desc->dz, dxp};
+                    const MTLSize in_tg = MTLSizeMake(
+                        (dxp + 63u) / 64u, desc->dy, desc->dz);
+                    const MTLSize th = MTLSizeMake(64u, 1u, 1u);
+                    id<MTLComputeCommandEncoder> pe =
+                        [pcb computeCommandEncoder];
+                    if (pe == nil) {
+                        st = BM_ERR_METAL;
+                    } else {
+                        [pe setComputePipelineState:
+                                eng->cache->wave_pad_x_in];
+                        [pe setBytes:&pp length:sizeof pp atIndex:2];
+                        [pe setBuffer:up offset:0u atIndex:0];
+                        [pe setBuffer:eng->wave_pad_buf[0] offset:0u atIndex:1];
+                        [pe dispatchThreadgroups:in_tg
+                            threadsPerThreadgroup:th];
+                        [pe setBuffer:uc offset:0u atIndex:0];
+                        [pe setBuffer:eng->wave_pad_buf[1] offset:0u atIndex:1];
+                        [pe dispatchThreadgroups:in_tg
+                            threadsPerThreadgroup:th];
+                        [pe endEncoding];
+                    }
+                }
+                if (st == BM_OK) {
+                    st = encode_wave_steps_internal(
+                        eng, pcb, eng->exec_scratch, &pd, eng->wave_pad_buf[0],
+                        0u, eng->wave_pad_buf[1], 0u, eng->wave_pad_buf[2], 0u,
+                        need_op ? eng->wave_pad_buf[3] : nil, 0u, 0u, pd.dz,
+                        desc->dx);
+                }
+                if (st == BM_OK) {
+                    gpu_pad_x_p pp = {desc->dx, desc->dy, desc->dz, dxp};
+                    const MTLSize out_tg = MTLSizeMake(
+                        (desc->dx + 63u) / 64u, desc->dy, desc->dz);
+                    const MTLSize th = MTLSizeMake(64u, 1u, 1u);
+                    id<MTLComputeCommandEncoder> pe =
+                        [pcb computeCommandEncoder];
+                    if (pe == nil) {
+                        st = BM_ERR_METAL;
+                    } else {
+                        [pe setComputePipelineState:
+                                eng->cache->wave_pad_x_out];
+                        [pe setBytes:&pp length:sizeof pp atIndex:2];
+                        [pe setBuffer:eng->wave_pad_buf[2] offset:0u atIndex:0];
+                        [pe setBuffer:oc offset:0u atIndex:1];
+                        [pe dispatchThreadgroups:out_tg
+                            threadsPerThreadgroup:th];
+                        if (need_op) {
+                            [pe setBuffer:eng->wave_pad_buf[3]
+                                    offset:0u atIndex:0];
+                            [pe setBuffer:op offset:0u atIndex:1];
+                            [pe dispatchThreadgroups:out_tg
+                                threadsPerThreadgroup:th];
+                        }
+                        [pe endEncoding];
+                    }
+                }
+                if (st == BM_OK) {
+                    st = commit_and_wait_locked(eng, pcb, gpu_ns_out);
+                }
+                pthread_mutex_unlock(&eng->lock);
+                return st;
+            }
             int allow_tb4 = wave_want_tb4(desc, 0u, desc->dz);
             uint32_t np = allow_tb4 ? (desc->n_steps / 4u + desc->n_steps % 4u)
                                     : desc->n_steps;
@@ -5576,7 +5848,7 @@ bm_status bm_gpu_grid3d_wave_steps(bm_gpu_grid3d *eng,
             }
             st = encode_wave_steps_internal(
                 eng, cb, np > 1u ? eng->exec_scratch : nil, desc, up, 0u, uc,
-                0u, oc, 0u, op, 0u, 0u, desc->dz);
+                0u, oc, 0u, op, 0u, 0u, desc->dz, 0u);
             if (st == BM_OK) st = commit_and_wait_locked(eng, cb, gpu_ns_out);
             pthread_mutex_unlock(&eng->lock);
             return st;
@@ -5626,7 +5898,7 @@ bm_status bm_gpu_grid3d_wave_steps(bm_gpu_grid3d *eng,
             }
             st = encode_wave_steps_internal(eng, cb, nil, &step1_d, cur_p, 0u,
                                             cur_c, 0u, dst, 0u, nil, 0u, 0u,
-                                            gz);
+                                            gz, 0u);
             if (st != BM_OK) {
                 pthread_mutex_unlock(&eng->lock);
                 return st;
