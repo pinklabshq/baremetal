@@ -2595,7 +2595,9 @@ bm_status bm_gpu_fft_run(bm_gpu_fft *plan, void *in_buf, void *out_buf,
                                             0u, plan->desc.batch);
                     if (gpu_ns_out != NULL) {
                         [cb commit];
+                        pthread_mutex_unlock(&plan->lock);
                         [cb waitUntilCompleted];
+                        pthread_mutex_lock(&plan->lock);
                         if (cb.status != MTLCommandBufferStatusCompleted) {
                             st = BM_ERR_METAL;
                         } else if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -2605,7 +2607,9 @@ bm_status bm_gpu_fft_run(bm_gpu_fft *plan, void *in_buf, void *out_buf,
                         uint64_t sig = ++plan->event_val;
                         [cb encodeSignalEvent:plan->event value:sig];
                         [cb commit];
+                        pthread_mutex_unlock(&plan->lock);
                         st = wait_cb_event(plan->event, sig, cb);
+                        pthread_mutex_lock(&plan->lock);
                     }
                 }
             }
