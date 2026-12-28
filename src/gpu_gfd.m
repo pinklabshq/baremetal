@@ -6442,11 +6442,20 @@ bm_status bm_gpu_gfd_swe_step_f32(bm_gpu_gfd *ctx, const bm_gfd_swe_desc *desc,
             return BM_ERR_ARG;
         }
 
+        // Per-call spectral work: every latitude row transforms n_lon points
+        // once per step, and the Legendre work grows with l_max.
+        const double spectral_work = (double)desc->n_lat *
+                                     (double)desc->n_lon *
+                                     (double)desc->n_steps *
+                                     (double)(desc->l_max + 1u);
         bm_gfd_mode eff = ctx->mode;
         if (eff == BM_GFD_AUTO) {
-            eff = (!has_priv && desc->n_lat <= 32u && desc->n_steps <= 2u)
-                      ? BM_GFD_CPU
-                      : BM_GFD_GPU;
+            // Below 128 latitude rows the GPU never wins, however long the run:
+            // the per-dispatch floor is paid per step inside the single command
+            // buffer and outweighs the wider engine. Above it the GPU takes over
+            // once the run is long enough to amortise that floor.
+            const int gpu_wide = desc->n_lat >= 128u && spectral_work >= 2.2e7;
+            eff = (!has_priv && !gpu_wide) ? BM_GFD_CPU : BM_GFD_GPU;
         }
         if (eff == BM_GFD_CPU) {
             return bm_cpu_gfd_swe_step_f32(
@@ -7168,7 +7177,14 @@ bm_status bm_gpu_gfd_letkf_f32(bm_gpu_gfd *ctx, const bm_gfd_letkf_desc *desc,
              6.0 * (double)desc->k_ens * desc->k_ens * desc->k_ens);
         bm_gfd_mode eff = ctx->mode;
         if (eff == BM_GFD_AUTO) {
-            eff = (!has_priv && desc->n_grid <= 32u) ? BM_GFD_CPU : BM_GFD_GPU;
+            // The CPU wins every grid and ensemble size the descriptor allows up
+            // to 1e8 work units, from 33x4 (0.004 ms against the GPU's 0.26 ms)
+            // to 16384x4; the plain GPU engine is slower than the CPU on all 29
+            // shapes measured. Past 1e8 the split wins, by 1.3x at 1.5e8 and
+            // 1.7x at 8.1e8, because the CPU half stops being the bottleneck.
+            if (has_priv) eff = BM_GFD_GPU;
+            else if (total_work <= 1.0e8) eff = BM_GFD_CPU;
+            else eff = BM_GFD_HETERO;
         }
         if (eff == BM_GFD_CPU) {
             return bm_cpu_gfd_letkf_f32(

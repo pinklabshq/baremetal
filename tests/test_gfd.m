@@ -3060,6 +3060,122 @@ static void test_hw_tsan_4caller(id<MTLDevice> dev, bm_gpu_gfd *g_gpu,
     }
 }
 
+// AUTO picks an engine; these assert which one, and that the output is that
+// engine's output. info.gpu_ns is 0.0 exactly when no command buffer ran, so it
+// reports the route without relying on the clock.
+static void test_hw_auto_routes(id<MTLDevice> dev, bm_gpu_gfd *g_cpu,
+                                bm_gpu_gfd *g_auto)
+{
+    bm_gfd_params gp = {0u, 0u};
+
+    // 1. SWE: a short narrow run (16 lats, 4 steps) must stay on the CPU.
+    {
+        const bm_gfd_swe_desc d = {10u, 16u, 32u, 4u, BM_GFD_SWE_RK4, 1.0e-5f,
+                                   1.0f, 1.0f, 1.0e4f, 0.0f, 0u};
+        CHECK(bm_gfd_swe_desc_check(&d) == BM_OK, "auto route swe narrow desc");
+        const size_t n = (size_t)d.n_lat * d.n_lon;
+        id<MTLBuffer> zi = mk_shared(dev, n * 4u), di = mk_shared(dev, n * 4u);
+        id<MTLBuffer> pi = mk_shared(dev, n * 4u);
+        id<MTLBuffer> zo = mk_shared(dev, n * 4u), dob = mk_shared(dev, n * 4u);
+        id<MTLBuffer> po = mk_shared(dev, n * 4u);
+        id<MTLBuffer> zc = mk_shared(dev, n * 4u), dc = mk_shared(dev, n * 4u);
+        id<MTLBuffer> pc = mk_shared(dev, n * 4u);
+        float *zp = (float *)zi.contents, *dp = (float *)di.contents;
+        float *pp = (float *)pi.contents;
+        for (size_t k = 0; k < n; k++) {
+            zp[k] = 1.0e-8f * (float)((k * 37u) % 13u);
+            dp[k] = 1.0e-12f * (float)((k * 11u) % 7u);
+            pp[k] = 1.0e4f;
+        }
+        bm_gfd_swe_info ai = {0}, ci = {0};
+        CHECK(bm_gpu_gfd_swe_step_f32(
+                  g_auto, &d, (__bridge void *)zi, (__bridge void *)di,
+                  (__bridge void *)pi, (__bridge void *)zo,
+                  (__bridge void *)dob, (__bridge void *)po, NULL, NULL, &gp,
+                  &ai) == BM_OK,
+              "auto route swe narrow");
+        CHECK(ai.gpu_ns == 0.0,
+              "auto swe narrow must run on the CPU, gpu_ns=%.0f", ai.gpu_ns);
+        CHECK(bm_gpu_gfd_swe_step_f32(
+                  g_cpu, &d, (__bridge void *)zi, (__bridge void *)di,
+                  (__bridge void *)pi, (__bridge void *)zc,
+                  (__bridge void *)dc, (__bridge void *)pc, NULL, NULL, &gp,
+                  &ci) == BM_OK,
+              "auto route swe narrow cpu ref");
+        CHECK(memcmp(zo.contents, zc.contents, n * 4u) == 0 &&
+                  memcmp(po.contents, pc.contents, n * 4u) == 0,
+              "auto swe narrow output must be the CPU output");
+    }
+
+    // 2. SWE: 128 lats with a 256-point grid and 8 steps is past the cut, so it
+    //    must run on the GPU.
+    {
+        const bm_gfd_swe_desc d = {85u, 128u, 256u, 8u, BM_GFD_SWE_RK4, 1.0e-5f,
+                                   1.0f, 1.0f, 1.0e4f, 0.0f, 0u};
+        CHECK(bm_gfd_swe_desc_check(&d) == BM_OK, "auto route swe wide desc");
+        const size_t n = (size_t)d.n_lat * d.n_lon;
+        id<MTLBuffer> zi = mk_shared(dev, n * 4u), di = mk_shared(dev, n * 4u);
+        id<MTLBuffer> pi = mk_shared(dev, n * 4u);
+        id<MTLBuffer> zo = mk_shared(dev, n * 4u), dob = mk_shared(dev, n * 4u);
+        id<MTLBuffer> po = mk_shared(dev, n * 4u);
+        float *zp = (float *)zi.contents, *dp = (float *)di.contents;
+        float *pp = (float *)pi.contents;
+        for (size_t k = 0; k < n; k++) {
+            zp[k] = 1.0e-8f * (float)((k * 37u) % 13u);
+            dp[k] = 1.0e-12f * (float)((k * 11u) % 7u);
+            pp[k] = 1.0e4f;
+        }
+        bm_gfd_swe_info ai = {0};
+        CHECK(bm_gpu_gfd_swe_step_f32(
+                  g_auto, &d, (__bridge void *)zi, (__bridge void *)di,
+                  (__bridge void *)pi, (__bridge void *)zo,
+                  (__bridge void *)dob, (__bridge void *)po, NULL, NULL, &gp,
+                  &ai) == BM_OK,
+              "auto route swe wide");
+        CHECK(ai.gpu_ns > 0.0,
+              "auto swe wide must run on the GPU, gpu_ns=%.0f", ai.gpu_ns);
+    }
+
+    // 3. LETKF: the CPU wins every ensemble size and grid, so AUTO must stay on
+    //    the CPU even where the old cut handed a 33-point grid to the GPU.
+    {
+        const bm_gfd_letkf_desc d = {33u, 8u, 4u, 2u, 1.05f, 0.0f, 0u};
+        CHECK(bm_gfd_letkf_desc_check(&d) == BM_OK, "auto route letkf desc");
+        const size_t nxb = (size_t)d.n_grid * d.n_state * d.k_ens;
+        const size_t nyb = (size_t)d.n_grid * d.n_obs * d.k_ens;
+        const size_t nyo = (size_t)d.n_grid * d.n_obs;
+        id<MTLBuffer> xbi = mk_shared(dev, nxb * 4u);
+        id<MTLBuffer> ybi = mk_shared(dev, nyb * 4u);
+        id<MTLBuffer> yo = mk_shared(dev, nyo * 4u);
+        id<MTLBuffer> rv = mk_shared(dev, nyo * 4u);
+        id<MTLBuffer> xao = mk_shared(dev, nxb * 4u);
+        id<MTLBuffer> xac = mk_shared(dev, nxb * 4u);
+        float *xp = (float *)xbi.contents, *yp = (float *)ybi.contents;
+        float *op = (float *)yo.contents, *rp = (float *)rv.contents;
+        for (size_t k = 0; k < nxb; k++) xp[k] = 1.0f + 0.1f * (float)(k % 9u);
+        for (size_t k = 0; k < nyb; k++) yp[k] = 1.0f + 0.1f * (float)(k % 5u);
+        for (size_t k = 0; k < nyo; k++) {
+            op[k] = 1.0f;
+            rp[k] = 0.01f;
+        }
+        bm_gfd_letkf_info ai = {0}, ci = {0};
+        CHECK(bm_gpu_gfd_letkf_f32(
+                  g_auto, &d, (__bridge void *)xbi, (__bridge void *)ybi,
+                  (__bridge void *)yo, (__bridge void *)rv, NULL,
+                  (__bridge void *)xao, NULL, &gp, &ai) == BM_OK,
+              "auto route letkf");
+        CHECK(ai.gpu_ns == 0.0,
+              "auto letkf must run on the CPU, gpu_ns=%.0f", ai.gpu_ns);
+        CHECK(bm_gpu_gfd_letkf_f32(
+                  g_cpu, &d, (__bridge void *)xbi, (__bridge void *)ybi,
+                  (__bridge void *)yo, (__bridge void *)rv, NULL,
+                  (__bridge void *)xac, NULL, &gp, &ci) == BM_OK,
+              "auto route letkf cpu ref");
+        CHECK(memcmp(xao.contents, xac.contents, nxb * 4u) == 0,
+              "auto letkf output must be the CPU output");
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -3096,6 +3212,7 @@ static void run_hw_tests(void)
 
         test_hw_sht_parity(dev, g_gpu, g_cpu, g_het, g_auto);
         test_hw_swe_parity(dev, g_gpu, g_cpu, g_auto);
+        test_hw_auto_routes(dev, g_cpu, g_auto);
         test_hw_semilag_baro_letkf_parity(dev, g_gpu, g_cpu, g_het, g_auto);
         test_hw_nonfinite_range_priority(dev, q, g_gpu, g_het);
         test_hw_private_matrix(dev, q, g_gpu, g_cpu, g_het, g_auto);
