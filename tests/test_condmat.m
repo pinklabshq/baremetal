@@ -2175,6 +2175,85 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_condmat_free(ctx_het);
 }
 
+// AUTO picks an engine; these assert which one, and that the numbers are that
+// engine's numbers. info.gpu_ns is 0.0 exactly when no command buffer ran, so it
+// reports the route without relying on the clock.
+static void test_hw_auto_routes(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = "";
+    bm_gpu_condmat *ctx_cpu = NULL, *ctx_auto = NULL;
+    CHECK(bm_gpu_condmat_create((__bridge void *)dev, (__bridge void *)q,
+                                BM_CONDMAT_CPU, &ctx_cpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_condmat_create((__bridge void *)dev, (__bridge void *)q,
+                                BM_CONDMAT_AUTO, &ctx_auto, msg, sizeof msg) == BM_OK);
+    if (!ctx_cpu || !ctx_auto) return;
+
+    // 1. KPM: 4096 sites x 64 moments x 4 vectors is CPU work, 65536 x 128 x 8
+    //    is GPU work.
+    {
+        const uint32_t ns = 4096u, nmom = 64u, nrv = 4u;
+        const uint32_t nnz = 3u * ns;
+        id<MTLBuffer> bro = alloc_shared(dev, ((size_t)ns + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> bci = alloc_shared(dev, (size_t)nnz * sizeof(uint32_t));
+        id<MTLBuffer> bva = alloc_shared(dev, (size_t)nnz * sizeof(float));
+        id<MTLBuffer> bmo = alloc_shared(dev, (size_t)nmom * sizeof(float));
+        id<MTLBuffer> bmc = alloc_shared(dev, (size_t)nmom * sizeof(float));
+        uint32_t *rop = (uint32_t *)bro.contents, *cip = (uint32_t *)bci.contents;
+        float *vap = (float *)bva.contents;
+        for (uint32_t i = 0u; i < ns; i++) {
+            rop[i] = 3u * i;
+            cip[3u * i + 0u] = i;
+            cip[3u * i + 1u] = (i + 1u) % ns;
+            cip[3u * i + 2u] = (i + ns - 1u) % ns;
+            vap[3u * i + 0u] = 0.5f * (float)(i % 5u) - 1.0f;
+            vap[3u * i + 1u] = -1.0f;
+            vap[3u * i + 2u] = -1.0f;
+        }
+        rop[ns] = nnz;
+        bm_condmat_kpm_params par = bm_condmat_kpm_params_default(
+            ns, nnz, nmom, nrv, 0u, 2.0f, 0.0f, 42ull);
+        bm_condmat_info ai, ci;
+        CHECK(bm_gpu_condmat_kpm_f32(ctx_auto, mbuf(bro, 0), mbuf(bci, 0),
+                                     mbuf(bva, 0), mnull(), mnull(), mbuf(bmo, 0),
+                                     mnull(), mnull(), &par, &ai) == BM_OK);
+        CHECK(ai.gpu_ns == 0.0);
+        CHECK(bm_gpu_condmat_kpm_f32(ctx_cpu, mbuf(bro, 0), mbuf(bci, 0),
+                                     mbuf(bva, 0), mnull(), mnull(), mbuf(bmc, 0),
+                                     mnull(), mnull(), &par, &ci) == BM_OK);
+        CHECK(memcmp(bmo.contents, bmc.contents, nmom * sizeof(float)) == 0);
+    }
+    {
+        const uint32_t ns = 65536u, nmom = 128u, nrv = 8u;
+        const uint32_t nnz = 3u * ns;
+        id<MTLBuffer> bro = alloc_shared(dev, ((size_t)ns + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> bci = alloc_shared(dev, (size_t)nnz * sizeof(uint32_t));
+        id<MTLBuffer> bva = alloc_shared(dev, (size_t)nnz * sizeof(float));
+        id<MTLBuffer> bmo = alloc_shared(dev, (size_t)nmom * sizeof(float));
+        uint32_t *rop = (uint32_t *)bro.contents, *cip = (uint32_t *)bci.contents;
+        float *vap = (float *)bva.contents;
+        for (uint32_t i = 0u; i < ns; i++) {
+            rop[i] = 3u * i;
+            cip[3u * i + 0u] = i;
+            cip[3u * i + 1u] = (i + 1u) % ns;
+            cip[3u * i + 2u] = (i + ns - 1u) % ns;
+            vap[3u * i + 0u] = 0.5f * (float)(i % 5u) - 1.0f;
+            vap[3u * i + 1u] = -1.0f;
+            vap[3u * i + 2u] = -1.0f;
+        }
+        rop[ns] = nnz;
+        bm_condmat_kpm_params par = bm_condmat_kpm_params_default(
+            ns, nnz, nmom, nrv, 0u, 2.0f, 0.0f, 42ull);
+        bm_condmat_info ai;
+        CHECK(bm_gpu_condmat_kpm_f32(ctx_auto, mbuf(bro, 0), mbuf(bci, 0),
+                                     mbuf(bva, 0), mnull(), mnull(), mbuf(bmo, 0),
+                                     mnull(), mnull(), &par, &ai) == BM_OK);
+        CHECK(ai.gpu_ns > 0.0);
+    }
+
+    bm_gpu_condmat_free(ctx_cpu);
+    bm_gpu_condmat_free(ctx_auto);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2200,6 +2279,7 @@ int main(int argc, char **argv)
             if (q != nil) {
                 test_hw_parity(dev, q);
                 test_hw_private_and_errors(dev, q);
+                test_hw_auto_routes(dev, q);
                 test_hw_encode_single_cb(dev, q);
                 test_hw_hetero_splits(dev, q);
                 test_hw_tsan(dev, q);
