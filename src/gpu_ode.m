@@ -45,7 +45,41 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_ode_sde_range(
 #define ODE_HETERO_HYSTERESIS 0.02
 #define ODE_HETERO_MIN_FRAC 0.08
 #define ODE_HETERO_MAX_FRAC 0.96
-#define ODE_AUTO_GPU_MIN_BATCH 128u
+// AUTO crossovers, one per integrator, from paired interleaved CPU/GPU runs (the
+// branch report has the tables). rk45 is latency-bound on the GPU, its crossover in
+// batch barely moves with dim or horizon, so it cuts on batch. The stiff and
+// adjoint arms cost the GPU a factor of dim more per trajectory than the CPU does,
+// so their crossovers are work cuts on batch*dim; sde's crossover moves with the
+// step count in the other direction and cuts on paths.
+//
+// Every one of these CPU arms is a bm_sme_pool_run with 2-10 threads, so each cut is
+// also held down to what still wins with the machine saturated: with 12 foreign
+// spinners on the 10 P-cores those arms lose 2-9x while the GPU arm stays flat, and a
+// route only survives that when its normal-load margin exceeds the collapse. Pulling
+// the cuts in until every moved row keeps a saturated margin is what set these
+// numbers: rk45 batch 512 is a 1.07x saturated tie, so the cut is 256; stiff work 2000
+// is 1.4x behind the GPU when saturated, so it is 1024; sde 1024 paths is 1.9x behind,
+// so it is 512.
+#define ODE_AUTO_GPU_MIN_BATCH_RK45 256u
+#define ODE_AUTO_GPU_MIN_BATCH_SDE 512u
+#define ODE_AUTO_GPU_MIN_WORK_STIFF 1024u
+#define ODE_AUTO_GPU_MIN_WORK_ADJOINT 4096u
+// Dim floor on the adjoint work cut. That integrator's GPU arm is not monotone in dim:
+// batch 128 with 64 steps costs 3.9 ms on the GPU at dim 16 and at dim 24 but 98 ms at
+// dim 20, 134 ms at dim 26 and 155 ms at dim 30, so the CPU arm is 3.5x behind where the
+// GPU is fast and 5-17x ahead where it is slow. ODE_AUTO_ADJOINT_CPU_MIN_DIM is the
+// smallest dim above which every dim measured holds its margin under saturation.
+//
+// Stiff gets no dim condition: with the work cut at 1024 a dim >= 32 row needs
+// batch < 32, and the batch floor below keeps every batch < 128 on the CPU arm, so such
+// a condition could never fire. The one row a dim >= 32 exclusion would have changed,
+// batch 32 / dim 32 (a 1.0x tie on the GPU at normal load and 1.7x when saturated),
+// would come with batch 64 / dim 32, which is 1.16x on the CPU at normal load - moving
+// that to the GPU would cost 16% against base, so the tie stays where it is.
+#define ODE_AUTO_ADJOINT_CPU_MIN_DIM 26u
+// The batch the old single cut used. It is kept as a floor under the work cuts so no
+// shape that used to run on the CPU arm moves to the GPU arm.
+#define ODE_AUTO_GPU_MIN_BATCH_FLOOR 128u
 #define ODE_MAX_STATE_VAL 1.0e12f
 #define ODE_MAX_PARAM_VAL 1.0e9f
 
@@ -4866,14 +4900,27 @@ static uint32_t compute_aligned_gpu_count(uint32_t total, uint64_t align,
     return (uint32_t)g;
 }
 
-static bm_ode_mode resolve_mode(bm_gpu_ode *eng, int any_priv, uint32_t work)
+// Work for the integrators whose crossover is batch*dim, floored at the old batch
+// cut: below ODE_AUTO_GPU_MIN_BATCH_FLOOR the result is 0, which always takes the
+// CPU arm. A dim below dim_cpu_min forces the GPU arm instead whatever the batch:
+// UINT32_MAX is above every cut, so resolve_mode returns BM_ODE_GPU for it.
+static inline uint32_t auto_work_with_floor(uint32_t batch, uint32_t dim,
+                                            uint32_t dim_cpu_min)
+{
+    if (batch < ODE_AUTO_GPU_MIN_BATCH_FLOOR) return 0u;
+    if (dim != 0u && dim < dim_cpu_min) return UINT32_MAX;
+    return batch * (dim == 0u ? 1u : dim);
+}
+
+static bm_ode_mode resolve_mode(bm_gpu_ode *eng, int any_priv, uint32_t work,
+                                uint32_t gpu_min_batch)
 {
     if (eng->mode == BM_ODE_CPU) return BM_ODE_CPU;
     if (eng->mode == BM_ODE_GPU) return BM_ODE_GPU;
     if (eng->mode == BM_ODE_HETERO) return BM_ODE_HETERO;
     // BM_ODE_AUTO: private buffers ALWAYS run on GPU (including work = 1!).
     if (any_priv) return BM_ODE_GPU;
-    if (work < ODE_AUTO_GPU_MIN_BATCH) return BM_ODE_CPU;
+    if (work < gpu_min_batch) return BM_ODE_CPU;
     return BM_ODE_GPU;
 }
 
@@ -6162,7 +6209,8 @@ bm_status bm_gpu_ode_rk45_f32(bm_gpu_ode *ctx, void *y0_ptr, void *sp_ptr,
             return BM_ERR_ARG;
         }
 
-        const bm_ode_mode eff = resolve_mode(ctx, any_priv, params->batch);
+        const bm_ode_mode eff = resolve_mode(ctx, any_priv, params->batch,
+                                             ODE_AUTO_GPU_MIN_BATCH_RK45);
         if (eff == BM_ODE_CPU) {
             return bm_cpu_ode_rk45_f32(
                 (const float *)y0_buf.contents,
@@ -6396,7 +6444,10 @@ bm_status bm_gpu_ode_stiff_f32(bm_gpu_ode *ctx, void *y0_ptr, void *sp_ptr,
             return BM_ERR_ARG;
         }
 
-        const bm_ode_mode eff = resolve_mode(ctx, any_priv, params->batch);
+        const bm_ode_mode eff = resolve_mode(
+            ctx, any_priv,
+            auto_work_with_floor(params->batch, params->dim, 0u),
+            ODE_AUTO_GPU_MIN_WORK_STIFF);
         if (eff == BM_ODE_CPU) {
             return bm_cpu_ode_stiff_f32(
                 (const float *)y0_buf.contents, (const float *)sp_buf.contents,
@@ -6622,7 +6673,11 @@ bm_status bm_gpu_ode_adjoint_f32(bm_gpu_ode *ctx, void *z0_ptr, void *tgt_ptr,
             return BM_ERR_ARG;
         }
 
-        const bm_ode_mode eff = resolve_mode(ctx, any_priv, params->batch);
+        const bm_ode_mode eff = resolve_mode(
+            ctx, any_priv,
+            auto_work_with_floor(params->batch, params->dim,
+                                 ODE_AUTO_ADJOINT_CPU_MIN_DIM),
+            ODE_AUTO_GPU_MIN_WORK_ADJOINT);
         if (eff == BM_ODE_CPU) {
             return bm_cpu_ode_adjoint_f32(
                 (const float *)z0_buf.contents, (const float *)tgt_buf.contents,
@@ -6854,7 +6909,8 @@ bm_status bm_gpu_ode_sde_f32(bm_gpu_ode *ctx, void *x0_ptr, void *sp_ptr,
             return BM_ERR_ARG;
         }
 
-        const bm_ode_mode eff = resolve_mode(ctx, any_priv, params->n_paths);
+        const bm_ode_mode eff = resolve_mode(ctx, any_priv, params->n_paths,
+                                             ODE_AUTO_GPU_MIN_BATCH_SDE);
         if (eff == BM_ODE_CPU) {
             return bm_cpu_ode_sde_f32(
                 (const float *)x0_buf.contents, (const float *)sp_buf.contents,
