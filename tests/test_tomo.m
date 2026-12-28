@@ -2330,6 +2330,247 @@ static int test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     return 0;
 }
 
+// AUTO picks the engine by size: a small 2D reconstruction is CPU work (its
+// GPU cost is the whole per-call floor), a large one or a 3D volume is GPU
+// work, and SIRT stays on the GPU at every size.
+static int test_hw_auto_routing(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = {0};
+    bm_gpu_tomo *e_cpu = NULL, *e_gpu = NULL, *e_auto = NULL;
+    CHECK(bm_gpu_tomo_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_TOMO_CPU, &e_cpu, msg, sizeof msg) == BM_OK,
+          "auto route cpu ctx: %s", msg);
+    CHECK(bm_gpu_tomo_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_TOMO_GPU, &e_gpu, msg, sizeof msg) == BM_OK,
+          "auto route gpu ctx: %s", msg);
+    CHECK(bm_gpu_tomo_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_TOMO_AUTO, &e_auto, msg, sizeof msg) == BM_OK,
+          "auto route auto ctx: %s", msg);
+
+    // 1. Small 2D FBP and Radon: AUTO must run the CPU engine and return its
+    //    bytes unchanged.
+    {
+        bm_tomo_radon2d_desc g = {1u, 32u, 32u, 16u, 49u, 1.0f, 1.0f, 0.0f,
+                                  0.5f};
+        bm_tomo_fbp2d_desc fbp = {g, BM_TOMO_FILTER_RAM_LAK, 1.0f, 0.0f};
+        size_t im_n = (size_t)g.height * g.width;
+        size_t si_n = (size_t)g.n_angles * g.n_det;
+        id<MTLBuffer> img_a = make_shared(dev, im_n * sizeof(float));
+        id<MTLBuffer> img_b = make_shared(dev, im_n * sizeof(float));
+        id<MTLBuffer> sia = make_shared(dev, si_n * sizeof(float));
+        id<MTLBuffer> sib = make_shared(dev, si_n * sizeof(float));
+        id<MTLBuffer> th = make_shared(dev, (size_t)g.n_angles * sizeof(float));
+        for (size_t i = 0u; i < im_n; i++) {
+            ((float *)img_a.contents)[i] = (float)((int)(i % 17u) - 8) * 0.1f;
+            ((float *)img_b.contents)[i] = 0.0f;
+        }
+        for (size_t i = 0u; i < si_n; i++) {
+            ((float *)sia.contents)[i] = (float)((int)(i % 13u) - 6) * 0.2f;
+            ((float *)sib.contents)[i] = 0.0f;
+        }
+        for (uint32_t a = 0u; a < g.n_angles; a++) {
+            ((float *)th.contents)[a] =
+                (float)((double)a * TOMO_TEST_PI / (double)g.n_angles);
+        }
+        double gns = -1.0;
+        CHECK(bm_gpu_tomo_fbp2d_f32(e_cpu, &fbp, (__bridge void *)sia, (__bridge void *)th,
+                                    (__bridge void *)img_a, NULL) == BM_OK,
+              "auto route fbp cpu");
+        CHECK(bm_gpu_tomo_fbp2d_f32(e_auto, &fbp, (__bridge void *)sia, (__bridge void *)th,
+                                    (__bridge void *)img_b, &gns) == BM_OK,
+              "auto route fbp auto");
+        CHECK(gns == 0.0, "fbp 32x32/16 AUTO must stay on the CPU (gpu_ns %.0f)",
+              gns);
+        CHECK(memcmp(img_a.contents, img_b.contents, im_n * sizeof(float)) == 0,
+              "fbp 32x32/16 AUTO bytes match the CPU engine");
+        memset(img_b.contents, 0, im_n * sizeof(float));
+        memset(sib.contents, 0, si_n * sizeof(float));
+        gns = -1.0;
+        CHECK(bm_gpu_tomo_radon2d_f32(e_cpu, &g, (__bridge void *)img_a, (__bridge void *)th,
+                                      (__bridge void *)sia, NULL) == BM_OK,
+              "auto route radon cpu");
+        CHECK(bm_gpu_tomo_radon2d_f32(e_auto, &g, (__bridge void *)img_a, (__bridge void *)th,
+                                      (__bridge void *)sib, &gns) == BM_OK,
+              "auto route radon auto");
+        CHECK(gns == 0.0,
+              "radon 32x32/16 AUTO must stay on the CPU (gpu_ns %.0f)", gns);
+        CHECK(memcmp(sia.contents, sib.contents, si_n * sizeof(float)) == 0,
+              "radon 32x32/16 AUTO bytes match the CPU engine");
+
+        // The radon2d cut stops at 32768. One thread is the only arm that
+        // holds under saturation, and one thread already loses above the
+        // bound (64x64/16 is 158 us against 120), so the rows over it stay
+        // on the GPU where they did before.
+        {
+            bm_tomo_radon2d_desc at = {1u, 32u, 32u, 32u, 49u, 1.0f, 1.0f,
+                                       0.0f, 0.5f};
+            bm_tomo_radon2d_desc over = {1u, 64u, 64u, 16u, 96u, 1.0f, 1.0f,
+                                         0.0f, 0.5f};
+            size_t at_im = (size_t)at.height * at.width;
+            size_t at_si = (size_t)at.n_angles * at.n_det;
+            size_t ov_im = (size_t)over.height * over.width;
+            size_t ov_si = (size_t)over.n_angles * over.n_det;
+            id<MTLBuffer> at_img = make_shared(dev, at_im * sizeof(float));
+            id<MTLBuffer> at_sa = make_shared(dev, at_si * sizeof(float));
+            id<MTLBuffer> at_sb = make_shared(dev, at_si * sizeof(float));
+            id<MTLBuffer> at_th = make_shared(dev, (size_t)at.n_angles * sizeof(float));
+            id<MTLBuffer> ov_img = make_shared(dev, ov_im * sizeof(float));
+            id<MTLBuffer> ov_sino = make_shared(dev, ov_si * sizeof(float));
+            id<MTLBuffer> ov_th = make_shared(dev, (size_t)over.n_angles * sizeof(float));
+            for (size_t i = 0u; i < at_im; i++) {
+                ((float *)at_img.contents)[i] = (float)((int)(i % 7u) - 3) * 0.25f;
+            }
+            for (size_t i = 0u; i < ov_im; i++) {
+                ((float *)ov_img.contents)[i] = (float)((int)(i % 5u) - 2) * 0.25f;
+            }
+            for (size_t i = 0u; i < ov_si; i++) {
+                ((float *)ov_sino.contents)[i] = 0.0f;
+            }
+            for (uint32_t a = 0u; a < at.n_angles; a++) {
+                ((float *)at_th.contents)[a] =
+                    (float)((double)a * TOMO_TEST_PI / (double)at.n_angles);
+            }
+            for (uint32_t a = 0u; a < over.n_angles; a++) {
+                ((float *)ov_th.contents)[a] =
+                    (float)((double)a * TOMO_TEST_PI / (double)over.n_angles);
+            }
+            CHECK(bm_gpu_tomo_radon2d_f32(e_cpu, &at, (__bridge void *)at_img,
+                                          (__bridge void *)at_th,
+                                          (__bridge void *)at_sa, NULL) == BM_OK,
+                  "auto route radon 32x32/32 cpu");
+            gns = -1.0;
+            CHECK(bm_gpu_tomo_radon2d_f32(e_auto, &at, (__bridge void *)at_img,
+                                          (__bridge void *)at_th,
+                                          (__bridge void *)at_sb, &gns) == BM_OK,
+                  "auto route radon 32x32/32 auto");
+            CHECK(gns == 0.0,
+                  "radon 32x32/32 at the cut must stay on the CPU (gpu_ns %.0f)",
+                  gns);
+            CHECK(memcmp(at_sa.contents, at_sb.contents, at_si * sizeof(float)) == 0,
+                  "radon 32x32/32 AUTO bytes match the CPU engine");
+            gns = -1.0;
+            CHECK(bm_gpu_tomo_radon2d_f32(e_auto, &over, (__bridge void *)ov_img,
+                                          (__bridge void *)ov_th,
+                                          (__bridge void *)ov_sino, &gns) == BM_OK,
+                  "auto route radon 64x64/16 auto");
+            CHECK(gns > 0.0,
+                  "radon 64x64/16 over the cut must stay on the GPU (gpu_ns %.0f)",
+                  gns);
+        }
+
+        // The same shapes with private storage still belong to the GPU.
+        id<MTLBuffer> img_priv = [dev
+            newBufferWithLength:im_n * sizeof(float)
+                        options:MTLResourceStorageModePrivate];
+        gns = -1.0;
+        CHECK(bm_gpu_tomo_fbp2d_f32(e_auto, &fbp, (__bridge void *)sia, (__bridge void *)th,
+                                    (__bridge void *)img_priv, &gns) == BM_OK,
+              "auto route fbp private stays BM_OK");
+        CHECK(gns > 0.0, "fbp private AUTO must run on the GPU (gpu_ns %.0f)",
+              gns);
+        CHECK(bm_gpu_tomo_fbp2d_f32(e_cpu, &fbp, (__bridge void *)sia, (__bridge void *)th,
+                                    (__bridge void *)img_priv, NULL) ==
+                  BM_ERR_ARG,
+              "fbp private on BM_TOMO_CPU still rejects");
+    }
+
+    // 2. Small 2D TV: CPU. Small 3D TV: GPU. Small SIRT: GPU.
+    {
+        bm_tomo_tv_desc tv2 = {1u, 1u, 32u, 32u, 10u, 0.05f, 0.35f,
+                               0.35f, 1.0f, 1u};
+        bm_tomo_tv_desc tv3 = {1u, 8u, 8u, 8u, 10u, 0.05f, 0.35f,
+                               0.35f, 1.0f, 1u};
+        size_t n2 = 32u * 32u, n3 = 8u * 8u * 8u;
+        id<MTLBuffer> f2 = make_shared(dev, n2 * sizeof(float));
+        id<MTLBuffer> u2a = make_shared(dev, n2 * sizeof(float));
+        id<MTLBuffer> u2b = make_shared(dev, n2 * sizeof(float));
+        id<MTLBuffer> f3 = make_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> u3 = make_shared(dev, n3 * sizeof(float));
+        for (size_t i = 0u; i < n2; i++) {
+            ((float *)f2.contents)[i] = (float)((int)(i % 11u) - 5) * 0.3f;
+            ((float *)u2a.contents)[i] = 0.0f;
+            ((float *)u2b.contents)[i] = 0.0f;
+        }
+        for (size_t i = 0u; i < n3; i++) {
+            ((float *)f3.contents)[i] = (float)((int)(i % 7u) - 3) * 0.3f;
+            ((float *)u3.contents)[i] = 0.0f;
+        }
+        double gns = -1.0;
+        CHECK(bm_gpu_tomo_tv_denoise_f32(e_cpu, &tv2, (__bridge void *)f2, (__bridge void *)u2a,
+                                         NULL) == BM_OK,
+              "auto route tv2 cpu");
+        CHECK(bm_gpu_tomo_tv_denoise_f32(e_auto, &tv2, (__bridge void *)f2, (__bridge void *)u2b,
+                                         &gns) == BM_OK,
+              "auto route tv2 auto");
+        CHECK(gns == 0.0,
+              "tv 1x1x32x32 AUTO must stay on the CPU (gpu_ns %.0f)", gns);
+        CHECK(memcmp(u2a.contents, u2b.contents, n2 * sizeof(float)) == 0,
+              "tv 1x1x32x32 AUTO bytes match the CPU engine");
+        gns = -1.0;
+        CHECK(bm_gpu_tomo_tv_denoise_f32(e_auto, &tv3, (__bridge void *)f3, (__bridge void *)u3,
+                                         &gns) == BM_OK,
+              "auto route tv3 auto");
+        CHECK(gns > 0.0,
+              "tv 1x8x8x8 AUTO must stay on the GPU (gpu_ns %.0f)", gns);
+
+        bm_tomo_radon2d_desc sg = {1u, 16u, 16u, 16u, 26u, 1.0f, 1.0f, 0.0f,
+                                   0.5f};
+        bm_tomo_sirt2d_desc sirt = {sg, 5u, 1u, 1.0f, 0.0f, 1.0f, 1u};
+        size_t s_im = (size_t)sg.height * sg.width;
+        size_t s_si = (size_t)sg.n_angles * sg.n_det;
+        id<MTLBuffer> s_img = make_shared(dev, s_im * sizeof(float));
+        id<MTLBuffer> s_sino = make_shared(dev, s_si * sizeof(float));
+        id<MTLBuffer> s_th = make_shared(dev, (size_t)sg.n_angles * sizeof(float));
+        for (size_t i = 0u; i < s_im; i++) ((float *)s_img.contents)[i] = 0.0f;
+        for (size_t i = 0u; i < s_si; i++) {
+            ((float *)s_sino.contents)[i] = (float)((int)(i % 9u) - 4) * 0.1f;
+        }
+        for (uint32_t a = 0u; a < sg.n_angles; a++) {
+            ((float *)s_th.contents)[a] =
+                (float)((double)a * TOMO_TEST_PI / (double)sg.n_angles);
+        }
+        gns = -1.0;
+        CHECK(bm_gpu_tomo_sirt2d_f32(e_auto, &sirt, (__bridge void *)s_sino, (__bridge void *)s_th,
+                                     (__bridge void *)s_img, &gns) == BM_OK,
+              "auto route sirt auto");
+        CHECK(gns > 0.0,
+              "sirt 16x16/16 it5 AUTO must stay on the GPU (gpu_ns %.0f)", gns);
+
+        // Above the cut the same call is GPU work again.
+        bm_tomo_radon2d_desc bg = {1u, 256u, 256u, 180u, 366u, 1.0f,
+                                   1.0f, 0.0f, 0.5f};
+        bm_tomo_fbp2d_desc bfb = {bg, BM_TOMO_FILTER_RAM_LAK, 1.0f, 0.0f};
+        size_t b_im = (size_t)bg.height * bg.width;
+        size_t b_si = (size_t)bg.n_angles * bg.n_det;
+        id<MTLBuffer> b_img = make_shared(dev, b_im * sizeof(float));
+        id<MTLBuffer> b_sino = make_shared(dev, b_si * sizeof(float));
+        id<MTLBuffer> b_th = make_shared(dev, (size_t)bg.n_angles * sizeof(float));
+        for (size_t i = 0u; i < b_im; i++) ((float *)b_img.contents)[i] = 0.0f;
+        for (size_t i = 0u; i < b_si; i++) ((float *)b_sino.contents)[i] = 0.1f;
+        for (uint32_t a = 0u; a < bg.n_angles; a++) {
+            ((float *)b_th.contents)[a] =
+                (float)((double)a * TOMO_TEST_PI / (double)bg.n_angles);
+        }
+        gns = -1.0;
+        CHECK(bm_gpu_tomo_fbp2d_f32(e_auto, &bfb, (__bridge void *)b_sino, (__bridge void *)b_th,
+                                    (__bridge void *)b_img, &gns) == BM_OK,
+              "auto route fbp large auto");
+        CHECK(gns > 0.0,
+              "fbp 256x256/180 AUTO must stay on the GPU (gpu_ns %.0f)", gns);
+        gns = -1.0;
+        CHECK(bm_gpu_tomo_radon2d_f32(e_auto, &bg, (__bridge void *)b_img, (__bridge void *)b_th,
+                                      (__bridge void *)b_sino, &gns) == BM_OK,
+              "auto route radon large auto");
+        CHECK(gns > 0.0,
+              "radon 256x256/180 AUTO must stay on the GPU (gpu_ns %.0f)", gns);
+    }
+
+    bm_gpu_tomo_free(e_cpu);
+    bm_gpu_tomo_free(e_gpu);
+    bm_gpu_tomo_free(e_auto);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2365,6 +2606,9 @@ int main(int argc, char **argv)
             return 1;
         }
         if (test_hw_private_buffer_matrix(dev, q) != 0) {
+            return 1;
+        }
+        if (test_hw_auto_routing(dev, q) != 0) {
             return 1;
         }
         if (test_hw_encode_canaries_and_chaining(dev, q) != 0) {
