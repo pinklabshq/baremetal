@@ -53,6 +53,11 @@ BM_MAG_HIDDEN bm_status bm_mag_cpu_thermal_range(
 #define MAG_PI 3.14159265358979323846264338327950288
 #define MAG_TWO_PI 6.28318530717958647692528676655900577
 
+#define MAG_LLG_AUTO_CPU_LEGACY_VOX 256ull
+#define MAG_LLG_AUTO_CPU_SMALL_VOX 2048ull
+#define MAG_LLG_AUTO_CPU_MAX_VOX 8192ull
+#define MAG_LLG_AUTO_CPU_MAX_WORK 65536ull
+
 #define MAG_HETERO_CAL_CALLS 7u
 #define MAG_HETERO_WINDOW 64u
 #define MAG_HETERO_ALONE_TICK 32u
@@ -4584,12 +4589,31 @@ bm_status bm_gpu_mag_llg_f32(
         return BM_ERR_ARG;
     }
     const size_t vox = (size_t)params->nx * params->ny * params->nz;
+    const uint64_t work = (uint64_t)vox * (uint64_t)params->n_steps;
+    const int cpu_side =
+        (uint64_t)vox <= MAG_LLG_AUTO_CPU_SMALL_VOX ||
+        ((uint64_t)vox <= MAG_LLG_AUTO_CPU_MAX_VOX &&
+         work <= MAG_LLG_AUTO_CPU_MAX_WORK);
     if (ctx->mode == BM_MAG_CPU ||
-        (ctx->mode == BM_MAG_AUTO && !any_priv && vox <= 256u)) {
+        (ctx->mode == BM_MAG_AUTO && !any_priv && cpu_side)) {
+        // A small film is all fixed cost on the GPU, whose LLG kernel is
+        // dispatched once per step: at 1,024 voxels x 10 steps the GPU needs
+        // 4,614 us against 93 us on one CPU thread. The crossover follows the
+        // voxel count, not the step count, so the arm takes either a small
+        // film of any length or a small step budget on a larger one.
+        // The CPU engine wakes the pool once per stage, so the rows this cut
+        // adds pay the wake 2-3 times per step. At load 29 the same 4,096 x 10
+        // call is 801 us on one thread and 3,868 us on the pool, and 2,048 x
+        // 1,000 steps is 14,637 us against 281,095 us: no added row keeps a
+        // win on the pool. Films of 256 voxels or less were already CPU rows
+        // before this cut and keep the engine's own thread count, where the
+        // pool is still 1.5x faster on a quiet machine.
+        bm_mag_llg_params p_cpu = *params;
+        if (vox > MAG_LLG_AUTO_CPU_LEGACY_VOX) p_cpu.threads = 1u;
         return bm_cpu_mag_llg_f32(
             shared_f32_ro(m_in), shared_f32_ro(h_ext_in),
             shared_f32_ro(p_spin_in), shared_f32_rw(m_out),
-            shared_f32_rw(heff_out), shared_f32_rw(energy_out), params, info);
+            shared_f32_rw(heff_out), shared_f32_rw(energy_out), &p_cpu, info);
     }
 
     @autoreleasepool {

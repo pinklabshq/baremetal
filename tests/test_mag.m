@@ -2375,6 +2375,114 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_mag_free(ctx);
 }
 
+#define MAG_AUTO_CHECK(cond, msg, ...)                                        \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "FAIL %s:%d: " msg "\n", __FILE__, __LINE__,      \
+                    ##__VA_ARGS__);                                          \
+            g_failures++;                                                    \
+        }                                                                    \
+    } while (0)
+
+// AUTO keeps a small film on the CPU and a large one on the GPU. The route is
+// asserted on the engine's own gpu_ns (0.0 when no command buffer ran) and the
+// bytes are compared against the explicit engine, never on timing.
+static void test_hw_auto_llg_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = {0};
+    bm_gpu_mag *e_cpu = NULL, *e_gpu = NULL, *e_auto = NULL;
+    CHECK(bm_gpu_mag_create((__bridge void *)dev, (__bridge void *)q, BM_MAG_CPU,
+                            &e_cpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_mag_create((__bridge void *)dev, (__bridge void *)q, BM_MAG_GPU,
+                            &e_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_mag_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_MAG_AUTO, &e_auto, msg, sizeof msg) == BM_OK);
+    const bm_mag_buf nil_b = {NULL, 0u};
+
+    struct {
+        uint32_t nx, ny, nz, steps;
+        int cpu; // expected AUTO route
+    } rows[] = {
+        {32u, 32u, 1u, 10u, 1},    // 1,024 voxels: the small film a 32x32
+                                   // microscope film starts at
+        {64u, 32u, 1u, 10u, 1},    // 2,048 voxels, inside the small-film bound
+        {64u, 32u, 1u, 1000u, 1},  // 2,048 voxels and a long run: the step
+                                   // count does not move the crossover
+        {64u, 64u, 1u, 4u, 1},     // 4,096 voxels with a small step budget
+        {64u, 64u, 1u, 20u, 0},    // same film past the work bound: GPU
+        {256u, 256u, 1u, 10u, 0},  // 65,536 voxels: GPU at any step count
+    };
+    const size_t rows_n = sizeof rows / sizeof rows[0];
+
+    for (size_t r = 0u; r < rows_n; r++) {
+        const uint32_t nx = rows[r].nx, ny = rows[r].ny, nz = rows[r].nz;
+        const size_t vox = (size_t)nx * ny * nz;
+        const size_t b3 = vox * 3u * sizeof(float), b1 = vox * sizeof(float);
+        bm_mag_llg_params par =
+            bm_mag_llg_params_default(nx, ny, nz, rows[r].steps, 5e-9f, 1e-13f);
+        par.h_ext[2] = 1.0e5f;
+        id<MTLBuffer> b_in = make_shared(dev, b3);
+        id<MTLBuffer> b_cpu = make_shared(dev, b3);
+        id<MTLBuffer> b_auto = make_shared(dev, b3);
+        id<MTLBuffer> b_gpu = make_shared(dev, b3);
+        id<MTLBuffer> b_heff = make_shared(dev, b3);
+        id<MTLBuffer> b_en = make_shared(dev, b1);
+        float *m = (float *)b_in.contents;
+        for (size_t i = 0u; i < vox; i++) {
+            m[3u * i] = 0.0f;
+            m[3u * i + 1u] = 0.0f;
+            m[3u * i + 2u] = 1.0f;
+        }
+
+        CHECK(bm_gpu_mag_llg_f32(e_cpu, wrap_buf(b_in, 0u), nil_b, nil_b,
+                                 wrap_buf(b_cpu, 0u), nil_b, nil_b, &par,
+                                 NULL) == BM_OK);
+        bm_mag_info info;
+        double auto_gns = -1.0;
+        memset(&info, 0, sizeof info);
+        info.gpu_ns = -1.0;
+        CHECK(bm_gpu_mag_llg_f32(e_auto, wrap_buf(b_in, 0u), nil_b, nil_b,
+                                 wrap_buf(b_auto, 0u), wrap_buf(b_heff, 0u),
+                                 wrap_buf(b_en, 0u), &par, &info) == BM_OK);
+        auto_gns = info.gpu_ns;
+        if (rows[r].cpu) {
+            MAG_AUTO_CHECK(auto_gns == 0.0,
+                  "llg %ux%ux%u/%u AUTO must stay on the CPU (gpu_ns %.0f)", nx,
+                  ny, nz, rows[r].steps, auto_gns);
+            MAG_AUTO_CHECK(memcmp(b_cpu.contents, b_auto.contents, b3) == 0,
+                  "llg %ux%ux%u/%u AUTO bytes match the CPU engine", nx, ny, nz,
+                  rows[r].steps);
+        } else {
+            MAG_AUTO_CHECK(auto_gns > 0.0,
+                  "llg %ux%ux%u/%u AUTO must run on the GPU (gpu_ns %.0f)", nx,
+                  ny, nz, rows[r].steps, auto_gns);
+            CHECK(bm_gpu_mag_llg_f32(e_gpu, wrap_buf(b_in, 0u), nil_b, nil_b,
+                                     wrap_buf(b_gpu, 0u), nil_b, nil_b, &par,
+                                     NULL) == BM_OK);
+            MAG_AUTO_CHECK(max_abs_diff((float *)b_gpu.contents,
+                               (float *)b_auto.contents, vox * 3u) < 1e-5,
+                  "llg %ux%ux%u/%u AUTO tracks the GPU engine", nx, ny, nz,
+                  rows[r].steps);
+        }
+
+        // Private storage still belongs to the GPU at every size.
+        id<MTLBuffer> b_priv_in = upload_private(dev, q, m, b3);
+        id<MTLBuffer> b_priv_out = upload_private(dev, q, NULL, b3);
+        memset(&info, 0, sizeof info);
+        info.gpu_ns = -1.0;
+        CHECK(bm_gpu_mag_llg_f32(e_auto, wrap_buf(b_priv_in, 0u), nil_b, nil_b,
+                                 wrap_buf(b_priv_out, 0u), nil_b, nil_b, &par,
+                                 &info) == BM_OK);
+        MAG_AUTO_CHECK(info.gpu_ns > 0.0,
+              "llg %ux%ux%u/%u private storage stays on the GPU (gpu_ns %.0f)",
+              nx, ny, nz, rows[r].steps, info.gpu_ns);
+    }
+
+    bm_gpu_mag_free(e_auto);
+    bm_gpu_mag_free(e_gpu);
+    bm_gpu_mag_free(e_cpu);
+}
+
 static void test_cpu_audit_hardening(void)
 {
     // 1. vol_cell float32 overflow/underflow & stt/sot gp-scaled overflow
@@ -2575,6 +2683,7 @@ int main(int argc, char **argv)
             test_hw_hetero_splits(dev, q);
             test_hw_tsan_stress(dev, q);
             test_hw_audit_hardening(dev, q);
+            test_hw_auto_llg_route(dev, q);
         }
     }
     if (g_failures != 0) {
