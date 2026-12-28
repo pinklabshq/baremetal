@@ -2115,7 +2115,9 @@ bm_status bm_gpu_conv2d_run(bm_gpu_conv2d *plan, void *in_buf, void *w_buf,
             }
             if (gpu_ns_out != NULL) {
                 [cb commit];
+                pthread_mutex_unlock(&plan->lock);
                 [cb waitUntilCompleted];
+                pthread_mutex_lock(&plan->lock);
                 if (cb.status != MTLCommandBufferStatusCompleted) {
                     pthread_mutex_unlock(&plan->lock);
                     return BM_ERR_GPU;
@@ -2127,7 +2129,9 @@ bm_status bm_gpu_conv2d_run(bm_gpu_conv2d *plan, void *in_buf, void *w_buf,
                 uint64_t sig = ++plan->signal;
                 [cb encodeSignalEvent:plan->event value:sig];
                 [cb commit];
+                pthread_mutex_unlock(&plan->lock);
                 st = wait_event_spin(plan, sig);
+                pthread_mutex_lock(&plan->lock);
             }
             pthread_mutex_unlock(&plan->lock);
             return st;

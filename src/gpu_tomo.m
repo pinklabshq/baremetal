@@ -1810,7 +1810,9 @@ static bm_status commit_and_wait_locked(bm_gpu_tomo *eng,
 {
     if (force_wait_ts || gpu_ns_out != NULL) {
         [cb commit];
+        pthread_mutex_unlock(&eng->lock);
         [cb waitUntilCompleted];
+        pthread_mutex_lock(&eng->lock);
         if (cb.status != MTLCommandBufferStatusCompleted) {
             return BM_ERR_GPU;
         }
@@ -1824,7 +1826,9 @@ static bm_status commit_and_wait_locked(bm_gpu_tomo *eng,
     const uint64_t sig = ++eng->signal;
     [cb encodeSignalEvent:eng->event value:sig];
     [cb commit];
+    pthread_mutex_unlock(&eng->lock);
     bm_status st = wait_event_spin(eng, sig);
+    pthread_mutex_lock(&eng->lock);
     if (st == BM_OK && cb.status == MTLCommandBufferStatusError) {
         return BM_ERR_GPU;
     }
