@@ -2857,6 +2857,162 @@ static NSString *const kClusterMslPartB = @
     "    }\n"
     "}\n"
     "\n"
+    "// Single-pass register-fused Logistic Regression for d <= 128 with any\n"
+    "// row stride. Same reduction and same threadgroup state as\n"
+    "// lr_fused_f4_256, but the row is loaded with scalar lanes instead of\n"
+    "// float4, so X does not have to be 16-byte aligned at every row. The\n"
+    "// slots past d are multiplied by zero weights and contribute nothing.\n"
+    "kernel void lr_fused_gen_f32(\n"
+    "    const device float *X [[buffer(0)]],\n"
+    "    const device float *Y [[buffer(1)]],\n"
+    "    const device float *W [[buffer(2)]],\n"
+    "    device float *part_gw [[buffer(3)]],\n"
+    "    device float2 *part_loss [[buffer(4)]],\n"
+    "    device float2 *part_gb [[buffer(5)]],\n"
+    "    constant LrParams &P [[buffer(6)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    uint lid [[thread_index_in_threadgroup]],\n"
+    "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "    uint sgl [[thread_index_in_simdgroup]]) {\n"
+    "    threadgroup float tg_gw[4][128];\n"
+    "    threadgroup float2 tg_loss[4];\n"
+    "    threadgroup float2 tg_gb[4];\n"
+    "\n"
+    "    const uint d = P.d;\n"
+    "    const bool k1 = (sgl + 32u < d), k2 = (sgl + 64u < d);\n"
+    "    const bool k3 = (sgl + 96u < d);\n"
+    "    const float w0 = (sgl < d) ? W[sgl] : 0.0f;\n"
+    "    const float w1 = k1 ? W[sgl + 32u] : 0.0f;\n"
+    "    const float w2 = k2 ? W[sgl + 64u] : 0.0f;\n"
+    "    const float w3 = k3 ? W[sgl + 96u] : 0.0f;\n"
+    "    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;\n"
+    "    float2 l_acc = float2(0.0f), gb_acc = float2(0.0f);\n"
+    "\n"
+    "    const uint r0 = P.n_start + uint(((ulong)tgid * P.n_count) / P.ntg);\n"
+    "    const uint r1 = P.n_start + uint(((ulong)(tgid + 1u) * P.n_count) / P.ntg);\n"
+    "    const float b_eff = (P.no_intercept != 0u) ? 0.0f : P.b;\n"
+    "\n"
+    "    for (uint i = r0 + sg; i < r1; i += 4u) {\n"
+    "        const device float *xr = X + (ulong)i * d;\n"
+    "        const float x0 = (sgl < d) ? xr[sgl] : 0.0f;\n"
+    "        const float x1 = k1 ? xr[sgl + 32u] : 0.0f;\n"
+    "        const float x2 = k2 ? xr[sgl + 64u] : 0.0f;\n"
+    "        const float x3 = k3 ? xr[sgl + 96u] : 0.0f;\n"
+    "        float z = fma(x0, w0, fma(x1, w1, fma(x2, w2, x3 * w3)));\n"
+    "        z = simd_sum(z) + b_eff;\n"
+    "        const float yi = Y[i];\n"
+    "        const float az = fabs(z);\n"
+    "        const float e = exp(-az);\n"
+    "        const float sp = stable_log1p_pos(e);\n"
+    "        const float li = (z >= 0.0f) ? fma(z, 1.0f - yi, sp) : fma(-yi, z, sp);\n"
+    "        const float pr = (z >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));\n"
+    "        const float res = pr - yi;\n"
+    "        if (sgl == 0u) {\n"
+    "            l_acc = twosum_add(l_acc, li);\n"
+    "            gb_acc = twosum_add(gb_acc, res);\n"
+    "        }\n"
+    "        g0 = fma(x0, res, g0);\n"
+    "        g1 = fma(x1, res, g1);\n"
+    "        g2 = fma(x2, res, g2);\n"
+    "        g3 = fma(x3, res, g3);\n"
+    "    }\n"
+    "\n"
+    "    if (sgl < d) tg_gw[sg][sgl] = g0;\n"
+    "    if (k1) tg_gw[sg][sgl + 32u] = g1;\n"
+    "    if (k2) tg_gw[sg][sgl + 64u] = g2;\n"
+    "    if (k3) tg_gw[sg][sgl + 96u] = g3;\n"
+    "    if (sgl == 0u) { tg_loss[sg] = l_acc; tg_gb[sg] = gb_acc; }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "\n"
+    "    device float *pgw = part_gw + (ulong)tgid * P.d;\n"
+    "    for (uint q = lid; q < P.d; q += 128u) {\n"
+    "        pgw[q] = (tg_gw[0][q] + tg_gw[1][q]) + (tg_gw[2][q] + tg_gw[3][q]);\n"
+    "    }\n"
+    "    if (lid == 0u) {\n"
+    "        part_loss[tgid] = twosum_pair(twosum_pair(tg_loss[0], tg_loss[1]),\n"
+    "                                      twosum_pair(tg_loss[2], tg_loss[3]));\n"
+    "        part_gb[tgid] = twosum_pair(twosum_pair(tg_gb[0], tg_gb[1]),\n"
+    "                                    twosum_pair(tg_gb[2], tg_gb[3]));\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "// Single-pass register-fused Logistic Regression for d <= 512 with any\n"
+    "// row stride: lr_fused_gen_f32 widened to sixteen lane slots.\n"
+    "kernel void lr_fused_wide_f32(\n"
+    "    const device float *X [[buffer(0)]],\n"
+    "    const device float *Y [[buffer(1)]],\n"
+    "    const device float *W [[buffer(2)]],\n"
+    "    device float *part_gw [[buffer(3)]],\n"
+    "    device float2 *part_loss [[buffer(4)]],\n"
+    "    device float2 *part_gb [[buffer(5)]],\n"
+    "    constant LrParams &P [[buffer(6)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    uint lid [[thread_index_in_threadgroup]],\n"
+    "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "    uint sgl [[thread_index_in_simdgroup]]) {\n"
+    "    threadgroup float tg_gw[4][512];\n"
+    "    threadgroup float2 tg_loss[4];\n"
+    "    threadgroup float2 tg_gb[4];\n"
+    "\n"
+    "    const uint d = P.d;\n"
+    "    float wv[16];\n"
+    "    float gv[16];\n"
+    "    for (uint u = 0u; u < 16u; u++) {\n"
+    "        const uint q = sgl + u * 32u;\n"
+    "        wv[u] = (q < d) ? W[q] : 0.0f;\n"
+    "        gv[u] = 0.0f;\n"
+    "    }\n"
+    "    float2 l_acc = float2(0.0f), gb_acc = float2(0.0f);\n"
+    "\n"
+    "    const uint r0 = P.n_start + uint(((ulong)tgid * P.n_count) / P.ntg);\n"
+    "    const uint r1 = P.n_start + uint(((ulong)(tgid + 1u) * P.n_count) / P.ntg);\n"
+    "    const float b_eff = (P.no_intercept != 0u) ? 0.0f : P.b;\n"
+    "\n"
+    "    for (uint i = r0 + sg; i < r1; i += 4u) {\n"
+    "        const device float *xr = X + (ulong)i * d;\n"
+    "        float xv[16];\n"
+    "        float z = 0.0f;\n"
+    "        for (uint u = 0u; u < 16u; u++) {\n"
+    "            const uint q = sgl + u * 32u;\n"
+    "            xv[u] = (q < d) ? xr[q] : 0.0f;\n"
+    "            z = fma(xv[u], wv[u], z);\n"
+    "        }\n"
+    "        z = simd_sum(z) + b_eff;\n"
+    "        const float yi = Y[i];\n"
+    "        const float az = fabs(z);\n"
+    "        const float e = exp(-az);\n"
+    "        const float sp = stable_log1p_pos(e);\n"
+    "        const float li = (z >= 0.0f) ? fma(z, 1.0f - yi, sp) : fma(-yi, z, sp);\n"
+    "        const float pr = (z >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));\n"
+    "        const float res = pr - yi;\n"
+    "        if (sgl == 0u) {\n"
+    "            l_acc = twosum_add(l_acc, li);\n"
+    "            gb_acc = twosum_add(gb_acc, res);\n"
+    "        }\n"
+    "        for (uint u = 0u; u < 16u; u++) {\n"
+    "            gv[u] = fma(xv[u], res, gv[u]);\n"
+    "        }\n"
+    "    }\n"
+    "\n"
+    "    for (uint u = 0u; u < 16u; u++) {\n"
+    "        const uint q = sgl + u * 32u;\n"
+    "        if (q < d) tg_gw[sg][q] = gv[u];\n"
+    "    }\n"
+    "    if (sgl == 0u) { tg_loss[sg] = l_acc; tg_gb[sg] = gb_acc; }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "\n"
+    "    device float *pgw = part_gw + (ulong)tgid * P.d;\n"
+    "    for (uint q = lid; q < P.d; q += 128u) {\n"
+    "        pgw[q] = (tg_gw[0][q] + tg_gw[1][q]) + (tg_gw[2][q] + tg_gw[3][q]);\n"
+    "    }\n"
+    "    if (lid == 0u) {\n"
+    "        part_loss[tgid] = twosum_pair(twosum_pair(tg_loss[0], tg_loss[1]),\n"
+    "                                      twosum_pair(tg_loss[2], tg_loss[3]));\n"
+    "        part_gb[tgid] = twosum_pair(twosum_pair(tg_gb[0], tg_gb[1]),\n"
+    "                                    twosum_pair(tg_gb[2], tg_gb[3]));\n"
+    "    }\n"
+    "}\n"
+    "\n"
     "// General 2-pass coalesced Logistic Regression for odd D or D > 512.\n"
     "kernel void lr_2pass_z_f32(\n"
     "    const device float *X [[buffer(0)]],\n"
@@ -3035,6 +3191,8 @@ typedef struct cluster_gpu_cache {
     id<MTLComputePipelineState> gmm_reduce_partial;
     id<MTLComputePipelineState> lr_fused_f4_256;
     id<MTLComputePipelineState> lr_fused_f4_512;
+    id<MTLComputePipelineState> lr_fused_gen;
+    id<MTLComputePipelineState> lr_fused_wide;
     id<MTLComputePipelineState> lr_2pass_z;
     id<MTLComputePipelineState> lr_2pass_xtr;
     id<MTLComputePipelineState> lr_reduce;
@@ -3076,6 +3234,8 @@ static void clear_cluster_cache(cluster_gpu_cache *c)
     c->gmm_reduce_partial = nil;
     c->lr_fused_f4_256 = nil;
     c->lr_fused_f4_512 = nil;
+    c->lr_fused_gen = nil;
+    c->lr_fused_wide = nil;
     c->lr_2pass_z = nil;
     c->lr_2pass_xtr = nil;
     c->lr_reduce = nil;
@@ -3188,6 +3348,10 @@ static cluster_gpu_cache *get_cluster_gpu_cache(id<MTLDevice> dev, char *msg,
         make_cl_pso(dev, lib, @"lr_fused_f4_256", msg, msg_sz);
     node->lr_fused_f4_512 =
         make_cl_pso(dev, lib, @"lr_fused_f4_512", msg, msg_sz);
+    node->lr_fused_gen =
+        make_cl_pso(dev, lib, @"lr_fused_gen_f32", msg, msg_sz);
+    node->lr_fused_wide =
+        make_cl_pso(dev, lib, @"lr_fused_wide_f32", msg, msg_sz);
     node->lr_2pass_z = make_cl_pso(dev, lib, @"lr_2pass_z_f32", msg, msg_sz);
     node->lr_2pass_xtr =
         make_cl_pso(dev, lib, @"lr_2pass_xtr_f32", msg, msg_sz);
@@ -3208,6 +3372,7 @@ static cluster_gpu_cache *get_cluster_gpu_cache(id<MTLDevice> dev, char *msg,
          node->gmm_em_direct != nil && node->gmm_mstep != nil &&
          node->gmm_mstep_fin != nil && node->gmm_reduce_partial != nil &&
          node->lr_fused_f4_256 != nil && node->lr_fused_f4_512 != nil &&
+         node->lr_fused_gen != nil && node->lr_fused_wide != nil &&
          node->lr_2pass_z != nil && node->lr_2pass_xtr != nil &&
          node->lr_reduce != nil && node->lr_reduce_partial != nil);
 
@@ -4375,7 +4540,15 @@ static bm_status encode_lr_grad_inner(
     const uint32_t ntg = choose_lr_ntg(n_count);
     const int use_f4_256 = (d <= 256u) && ((d & 3u) == 0u);
     const int use_f4_512 = (!use_f4_256) && (d <= 512u) && ((d & 3u) == 0u);
-    const int use_fused = use_f4_256 || use_f4_512;
+    // Row lengths that are not a multiple of 4 cannot use the float4 kernels,
+    // because every row then starts at a different 16-byte phase. They used to
+    // fall back to the two-pass pair (lr_2pass_z_f32 + lr_2pass_xtr_f32), which
+    // streams X twice and round-trips resid[n] through VRAM; these scalar-lane
+    // fused kernels keep the single pass over X and only lose the vector load.
+    const int use_gen = (!use_f4_256) && (!use_f4_512) && (d <= 128u);
+    const int use_wide =
+        (!use_f4_256) && (!use_f4_512) && (!use_gen) && (d <= 512u);
+    const int use_fused = use_f4_256 || use_f4_512 || use_gen || use_wide;
 
     if (!ensure_c_priv(sc, ctx->dev, CSC_PRIV_0,
                        use_fused ? 64u : ((size_t)n_count * sizeof(float))) ||
@@ -4424,9 +4597,12 @@ static bm_status encode_lr_grad_inner(
         [enc setBytes:&p length:sizeof p atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
-    } else if (use_f4_512) {
-        const uint32_t tg = align_tg_simd(ch->lr_fused_f4_512, 128u);
-        [enc setComputePipelineState:ch->lr_fused_f4_512];
+    } else if (use_f4_512 || use_gen || use_wide) {
+        id<MTLComputePipelineState> fpso =
+            use_f4_512 ? ch->lr_fused_f4_512
+                       : (use_gen ? ch->lr_fused_gen : ch->lr_fused_wide);
+        const uint32_t tg = align_tg_simd(fpso, 128u);
+        [enc setComputePipelineState:fpso];
         [enc setBuffer:x_buf offset:x_off atIndex:0];
         [enc setBuffer:y_buf offset:y_off atIndex:1];
         [enc setBuffer:w_buf offset:w_off atIndex:2];
