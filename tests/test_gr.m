@@ -1315,6 +1315,179 @@ static void test_hw_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_gr_free(ctx_cpu);
 }
 
+// AUTO must reach the CPU arm on the shapes below the cut and a command-buffer
+// arm above it. bm_gr_info.gpu_ns stays 0.0 when no command buffer ran, so the
+// route is asserted on that rather than on wall time; the CPU-route output is
+// then memcmp'd against the explicit BM_GR_CPU engine, which is the same
+// function on the same input. Shapes here are held-out (not the ones the cut
+// points were fitted on); see reports/10wh/10wh-aerogr.md.
+static void test_hw_auto_routes(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    printf("[gr_hw] AUTO route: CPU arm below the cut, GPU/HETERO above...\n");
+    bm_gpu_gr *g_auto = NULL, *g_cpu = NULL, *g_gpu = NULL;
+    char msg[256] = "";
+    CHECK(bm_gpu_gr_create((__bridge void *)dev, (__bridge void *)q, BM_GR_AUTO,
+                           &g_auto, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_gr_create((__bridge void *)dev, (__bridge void *)q, BM_GR_CPU,
+                           &g_cpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_gr_create((__bridge void *)dev, (__bridge void *)q, BM_GR_GPU,
+                           &g_gpu, msg, sizeof msg) == BM_OK);
+    if (!g_auto || !g_cpu || !g_gpu) return;
+    uint64_t sd = 9137ull;
+
+    // 1. matched_filter: CPU while K <= 8, or while the FFT is <= 512 points
+    //    and K <= 256. Small (2, 256) is CPU; large (256, 4096) is GPU.
+    for (int tag = 0; tag < 2; tag++) {
+        const int small = (tag == 0);
+        const uint32_t K = small ? 2u : 256u, nfft = small ? 256u : 4096u;
+        const uint32_t half = (nfft >> 1u) + 1u;
+        bm_gr_matched_filter_params mp = bm_gr_matched_filter_params_default(
+            K, nfft, 2u, (nfft >> 1u) - 2u, 8u, 1.0f);
+        id<MTLBuffer> bs = make_shared(dev, (size_t)half * 8u);
+        id<MTLBuffer> bh = make_shared(dev, (size_t)K * half * 8u);
+        id<MTLBuffer> bp = make_shared(dev, (size_t)half * 4u);
+        id<MTLBuffer> btr = make_shared(dev, (size_t)K * 16u);
+        id<MTLBuffer> bpi = make_shared(dev, (size_t)K * 4u);
+        id<MTLBuffer> ctr = make_shared(dev, (size_t)K * 16u);
+        id<MTLBuffer> cpi = make_shared(dev, (size_t)K * 4u);
+        float *sp = (float *)bs.contents, *hp = (float *)bh.contents;
+        float *pp = (float *)bp.contents;
+        for (uint32_t m = 0u; m < half; m++) {
+            sp[2u * m] = (float)(rng_u01(&sd) - 0.5);
+            sp[2u * m + 1u] = (float)(rng_u01(&sd) - 0.5);
+            pp[m] = 1.0f + 0.5f * (float)rng_u01(&sd);
+        }
+        for (size_t i = 0u; i < (size_t)K * half * 2u; i++) {
+            hp[i] = (float)(rng_u01(&sd) - 0.5);
+        }
+        bm_gr_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_gr_matched_filter_f32(g_auto, mbuf(bs, 0u), mbuf(bh, 0u),
+                                           mbuf(bp, 0u), mbuf(btr, 0u),
+                                           mbuf(bpi, 0u), mnull(), &mp,
+                                           &ia) == BM_OK);
+        if (small) {
+            CHECK(bm_gpu_gr_matched_filter_f32(
+                      g_cpu, mbuf(bs, 0u), mbuf(bh, 0u), mbuf(bp, 0u),
+                      mbuf(ctr, 0u), mbuf(cpi, 0u), mnull(), &mp,
+                      NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == K);
+            CHECK(memcmp(btr.contents, ctr.contents, (size_t)K * 16u) == 0);
+            CHECK(memcmp(bpi.contents, cpi.contents, (size_t)K * 4u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+    }
+
+    // 2. TOV: CPU while n_stars <= 128. (4, 512) is CPU, (1024, 512) is not.
+    for (int tag = 0; tag < 2; tag++) {
+        const int small = (tag == 0);
+        const uint32_t N = small ? 4u : 1024u;
+        bm_gr_tov_params tp =
+            bm_gr_tov_params_default(N, 512u, 0.04f, 100.0f, 2.0f);
+        id<MTLBuffer> bin = make_shared(dev, (size_t)N * 4u);
+        id<MTLBuffer> bo = make_shared(dev, (size_t)N * 32u);
+        id<MTLBuffer> co = make_shared(dev, (size_t)N * 32u);
+        float *rh = (float *)bin.contents;
+        for (uint32_t i = 0u; i < N; i++) {
+            rh[i] = 2e-4f + 3e-3f * (float)(i % 64u) / 64.0f;
+        }
+        bm_gr_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_gr_tov_f32(g_auto, mbuf(bin, 0u), mbuf(bo, 0u), &tp,
+                                &ia) == BM_OK);
+        if (small) {
+            CHECK(bm_gpu_gr_tov_f32(g_cpu, mbuf(bin, 0u), mbuf(co, 0u), &tp,
+                                    NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == N);
+            CHECK(memcmp(bo.contents, co.contents, (size_t)N * 32u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+    }
+
+    // 3. PN waveform: CPU while n_templates <= 16. (1, 256) is CPU,
+    //    (256, 1024) is not.
+    for (int tag = 0; tag < 2; tag++) {
+        const int small = (tag == 0);
+        const uint32_t B = small ? 1u : 256u, T = small ? 256u : 1024u;
+        bm_gr_pn_waveform_params pp =
+            bm_gr_pn_waveform_params_default(B, T, 1.0f / 1024.0f);
+        id<MTLBuffer> bin = make_shared(dev, (size_t)B * 32u);
+        id<MTLBuffer> hp = make_shared(dev, (size_t)B * T * 4u);
+        id<MTLBuffer> hc = make_shared(dev, (size_t)B * T * 4u);
+        id<MTLBuffer> cp = make_shared(dev, (size_t)B * T * 4u);
+        id<MTLBuffer> cc = make_shared(dev, (size_t)B * T * 4u);
+        float *bi = (float *)bin.contents;
+        for (uint32_t b = 0u; b < B; b++) {
+            bi[8u * b + 0u] = 10.0f + 15.0f * (float)rng_u01(&sd);
+            bi[8u * b + 1u] = 8.0f + 12.0f * (float)rng_u01(&sd);
+            bi[8u * b + 2u] = 0.0f;
+            bi[8u * b + 3u] = 0.0f;
+            bi[8u * b + 4u] = 200.0f;
+            bi[8u * b + 5u] = 0.3f;
+            bi[8u * b + 6u] = 0.1f;
+            bi[8u * b + 7u] = 0.0f;
+        }
+        bm_gr_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_gr_pn_waveform_f32(g_auto, mbuf(bin, 0u), mbuf(hp, 0u),
+                                        mbuf(hc, 0u), mnull(), mnull(), &pp,
+                                        &ia) == BM_OK);
+        if (small) {
+            CHECK(bm_gpu_gr_pn_waveform_f32(g_cpu, mbuf(bin, 0u), mbuf(cp, 0u),
+                                            mbuf(cc, 0u), mnull(), mnull(),
+                                            &pp, NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == B);
+            CHECK(memcmp(hp.contents, cp.contents, (size_t)B * T * 4u) == 0);
+            CHECK(memcmp(hc.contents, cc.contents, (size_t)B * T * 4u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+    }
+
+    // 4. Kerr ray: CPU while n_rays <= 1024. (32, 200) and (1024, 4096) are
+    //    CPU, (16384, 200) is not. The middle case is there because n_steps
+    //    raises both engines together: 1024 rays with 20x the steps still
+    //    belongs to the CPU.
+    for (int tag = 0; tag < 3; tag++) {
+        const uint32_t nr = tag == 0 ? 32u : (tag == 1 ? 1024u : 16384u);
+        bm_gr_kerr_ray_params kp =
+            bm_gr_kerr_ray_params_default(nr, tag == 1 ? 4096u : 200u, 1.0f, 0.9f,
+                                          100.0f, 1.4f);
+        kp.r_disk_in = 0.0f;
+        kp.r_disk_out = 30.0f;
+        id<MTLBuffer> bin = make_shared(dev, (size_t)nr * 8u);
+        id<MTLBuffer> bo = make_shared(dev, (size_t)nr * 32u);
+        id<MTLBuffer> bs = make_shared(dev, (size_t)nr * 4u);
+        id<MTLBuffer> co = make_shared(dev, (size_t)nr * 32u);
+        id<MTLBuffer> cs = make_shared(dev, (size_t)nr * 4u);
+        float *ri = (float *)bin.contents;
+        for (uint32_t i = 0u; i < nr; i++) {
+            ri[2u * i] = (float)((rng_u01(&sd) - 0.5) * 20.0);
+            ri[2u * i + 1u] = (float)((rng_u01(&sd) - 0.5) * 20.0);
+        }
+        bm_gr_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_gr_kerr_ray_f32(g_auto, mbuf(bin, 0u), mbuf(bo, 0u),
+                                     mbuf(bs, 0u), &kp, &ia) == BM_OK);
+        if (tag < 2) {
+            CHECK(bm_gpu_gr_kerr_ray_f32(g_cpu, mbuf(bin, 0u), mbuf(co, 0u),
+                                         mbuf(cs, 0u), &kp, NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0 && ia.gpu_items == 0u && ia.cpu_items == nr);
+            CHECK(memcmp(bo.contents, co.contents, (size_t)nr * 32u) == 0);
+            CHECK(memcmp(bs.contents, cs.contents, (size_t)nr * 4u) == 0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+            (void)g_gpu;
+        }
+    }
+
+    bm_gpu_gr_free(g_auto);
+    bm_gpu_gr_free(g_cpu);
+    bm_gpu_gr_free(g_gpu);
+}
+
 static void test_hw_private_and_errors(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_gr *ctx_gpu = NULL, *ctx_het = NULL, *ctx_auto = NULL,
@@ -1903,6 +2076,7 @@ int main(int argc, char **argv)
             CHECK(q != nil);
             if (q != nil) {
                 test_hw_parity(dev, q);
+                test_hw_auto_routes(dev, q);
                 test_hw_private_and_errors(dev, q);
                 test_hw_single_cb_canaries(dev, q);
                 test_hw_hetero_splits_and_recal(dev, q);
