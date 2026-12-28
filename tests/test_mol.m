@@ -2090,6 +2090,182 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_mol_free(ctx_h);
 }
 
+#define MOL_AUTO_CHECK(cond, msg, ...)                                        \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "FAIL %s:%d: " msg "\n", __FILE__, __LINE__,      \
+                    ##__VA_ARGS__);                                          \
+            g_failures++;                                                    \
+        }                                                                    \
+    } while (0)
+
+// AUTO keeps a small batched Kabsch and a small contact map on the CPU and a
+// large one on the GPU or the split. The route is asserted on the engine's own
+// gpu_ns (0.0 when no command buffer ran) and the bytes are compared against
+// the explicit engine, never on timing.
+static void test_hw_auto_kabsch_contact_route(id<MTLDevice> dev,
+                                              id<MTLCommandQueue> q)
+{
+    char msg[256] = {0};
+    bm_gpu_mol *e_cpu = NULL, *e_gpu = NULL, *e_auto = NULL;
+    CHECK(bm_gpu_mol_create((__bridge void *)dev, (__bridge void *)q, BM_MOL_CPU,
+                            &e_cpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_mol_create((__bridge void *)dev, (__bridge void *)q, BM_MOL_GPU,
+                            &e_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_mol_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_MOL_AUTO, &e_auto, msg, sizeof msg) == BM_OK);
+    const bm_mol_buf nil_b = {NULL, 0u};
+    const uint64_t seed = 20261228ull;
+
+    // 1. kabsch_rmsd: 64 x 1,024 (65,536 atom-frames) is CPU work, 32 x 16,384
+    //    is 524,288 and belongs to the GPU because the batch is under 64.
+    {
+        struct {
+            uint32_t B, N;
+            int cpu;
+        } rows[] = {
+            {8u, 256u, 1},       // 2,048: below the old cut, still CPU
+            {64u, 1024u, 1},     // 65,536: at the old cut, and a 7x GPU loss
+            {128u, 2048u, 1},    // 262,144: still CPU
+            {32u, 16384u, 0},    // 524,288 with B < 64: GPU
+        };
+        for (size_t r = 0u; r < sizeof rows / sizeof rows[0]; r++) {
+            const uint32_t B = rows[r].B, N = rows[r].N;
+            float *mob = (float *)calloc((size_t)B * N * 4u, sizeof(float));
+            float *ref = (float *)calloc((size_t)N * 4u, sizeof(float));
+            CHECK(mob != NULL && ref != NULL);
+            uint64_t st = seed;
+            for (size_t i = 0u; i < (size_t)B * N; i++) {
+                mob[4u * i] = (float)u01(&st) * 2.0f - 1.0f;
+                mob[4u * i + 1u] = (float)u01(&st) * 2.0f - 1.0f;
+                mob[4u * i + 2u] = (float)u01(&st) * 2.0f - 1.0f;
+                mob[4u * i + 3u] = 1.0f;
+            }
+            for (size_t i = 0u; i < N; i++) {
+                ref[4u * i] = mob[4u * i] + 0.1f;
+                ref[4u * i + 1u] = mob[4u * i + 1u] - 0.1f;
+                ref[4u * i + 2u] = mob[4u * i + 2u] + 0.05f;
+                ref[4u * i + 3u] = 1.0f;
+            }
+            id<MTLBuffer> b_mob = alloc_shared(dev, (size_t)B * N * 16u);
+            id<MTLBuffer> b_ref = alloc_shared(dev, (size_t)N * 16u);
+            id<MTLBuffer> b_rot_cpu = alloc_shared(dev, (size_t)B * 36u);
+            id<MTLBuffer> b_rot_auto = alloc_shared(dev, (size_t)B * 36u);
+            id<MTLBuffer> b_rot_gpu = alloc_shared(dev, (size_t)B * 36u);
+            id<MTLBuffer> b_tr = alloc_shared(dev, (size_t)B * 16u);
+            id<MTLBuffer> b_rms = alloc_shared(dev, (size_t)B * 4u);
+            memcpy(b_mob.contents, mob, (size_t)B * N * 16u);
+            memcpy(b_ref.contents, ref, (size_t)N * 16u);
+            free(mob);
+            free(ref);
+            bm_mol_kabsch_params par;
+            memset(&par, 0, sizeof par);
+            par.batch = B;
+            par.n_atoms = N;
+
+            CHECK(bm_gpu_mol_kabsch_rmsd_f32(
+                      e_cpu, mbuf(b_mob, 0u), mbuf(b_ref, 0u), nil_b,
+                      mbuf(b_rot_cpu, 0u), mbuf(b_tr, 0u), mbuf(b_rms, 0u),
+                      nil_b, &par, NULL) == BM_OK);
+            bm_mol_info info;
+            memset(&info, 0, sizeof info);
+            info.gpu_ns = -1.0;
+            CHECK(bm_gpu_mol_kabsch_rmsd_f32(
+                      e_auto, mbuf(b_mob, 0u), mbuf(b_ref, 0u), nil_b,
+                      mbuf(b_rot_auto, 0u), mbuf(b_tr, 0u), mbuf(b_rms, 0u),
+                      nil_b, &par, &info) == BM_OK);
+            if (rows[r].cpu) {
+                MOL_AUTO_CHECK(info.gpu_ns == 0.0,
+                      "kabsch %ux%u AUTO must stay on the CPU (gpu_ns %.0f)", B,
+                      N, info.gpu_ns);
+                MOL_AUTO_CHECK(memcmp(b_rot_cpu.contents, b_rot_auto.contents,
+                             (size_t)B * 36u) == 0,
+                      "kabsch %ux%u AUTO bytes match the CPU engine", B, N);
+            } else {
+                MOL_AUTO_CHECK(info.gpu_ns > 0.0,
+                      "kabsch %ux%u AUTO must run on the GPU (gpu_ns %.0f)", B,
+                      N, info.gpu_ns);
+                CHECK(bm_gpu_mol_kabsch_rmsd_f32(
+                          e_gpu, mbuf(b_mob, 0u), mbuf(b_ref, 0u), nil_b,
+                          mbuf(b_rot_gpu, 0u), mbuf(b_tr, 0u), mbuf(b_rms, 0u),
+                          nil_b, &par, NULL) == BM_OK);
+                MOL_AUTO_CHECK(rel_l2_f32((const float *)b_rot_gpu.contents,
+                                 (const float *)b_rot_auto.contents,
+                                 (size_t)B * 9u) < 1e-5,
+                      "kabsch %ux%u AUTO tracks the GPU engine", B, N);
+            }
+        }
+    }
+
+    // 2. contact_map: 256 atoms is 65,536 pairs and CPU work, 768 atoms is
+    //    589,824 pairs and GPU work.
+    {
+        struct {
+            uint32_t N;
+            int cpu;
+        } rows[] = {
+            {256u, 1}, {512u, 1}, {768u, 0}, {1024u, 0},
+        };
+        for (size_t r = 0u; r < sizeof rows / sizeof rows[0]; r++) {
+            const uint32_t N = rows[r].N;
+            const uint32_t B = 1u;
+            const size_t mat = (size_t)B * N * N * 4u;
+            float *co = (float *)calloc((size_t)B * N * 4u, sizeof(float));
+            CHECK(co != NULL);
+            for (uint32_t i = 0u; i < N; i++) {
+                co[4u * i] = 6.0f * (float)(i % 32u) / 32.0f;
+                co[4u * i + 1u] = 6.0f * (float)((i / 32u) % 8u) / 8.0f;
+                co[4u * i + 2u] = 6.0f * (float)((i / 256u) % 8u) / 8.0f;
+                co[4u * i + 3u] = 1.0f;
+            }
+            id<MTLBuffer> b_co = alloc_shared(dev, (size_t)B * N * 16u);
+            id<MTLBuffer> b_q = alloc_shared(dev, (size_t)B * 4u);
+            id<MTLBuffer> b_cpu = alloc_shared(dev, mat);
+            id<MTLBuffer> b_auto = alloc_shared(dev, mat);
+            id<MTLBuffer> b_gpu = alloc_shared(dev, mat);
+            memcpy(b_co.contents, co, (size_t)B * N * 16u);
+            free(co);
+            bm_mol_contact_params par;
+            memset(&par, 0, sizeof par);
+            par.batch = B;
+            par.n_atoms = N;
+            par.r0 = 8.0f;
+
+            CHECK(bm_gpu_mol_contact_map_f32(
+                      e_cpu, mbuf(b_co, 0u), nil_b, mbuf(b_cpu, 0u), nil_b,
+                      mbuf(b_q, 0u), nil_b, nil_b, &par, NULL) == BM_OK);
+            bm_mol_info info;
+            memset(&info, 0, sizeof info);
+            info.gpu_ns = -1.0;
+            CHECK(bm_gpu_mol_contact_map_f32(
+                      e_auto, mbuf(b_co, 0u), nil_b, mbuf(b_auto, 0u), nil_b,
+                      mbuf(b_q, 0u), nil_b, nil_b, &par, &info) == BM_OK);
+            if (rows[r].cpu) {
+                MOL_AUTO_CHECK(info.gpu_ns == 0.0,
+                      "contact 1x%u AUTO must stay on the CPU (gpu_ns %.0f)", N,
+                      info.gpu_ns);
+                MOL_AUTO_CHECK(memcmp(b_cpu.contents, b_auto.contents, mat) == 0,
+                      "contact 1x%u AUTO bytes match the CPU engine", N);
+            } else {
+                MOL_AUTO_CHECK(info.gpu_ns > 0.0,
+                      "contact 1x%u AUTO must run on the GPU (gpu_ns %.0f)", N,
+                      info.gpu_ns);
+                CHECK(bm_gpu_mol_contact_map_f32(
+                          e_gpu, mbuf(b_co, 0u), nil_b, mbuf(b_gpu, 0u), nil_b,
+                          mbuf(b_q, 0u), nil_b, nil_b, &par, NULL) == BM_OK);
+                MOL_AUTO_CHECK(rel_l2_f32((const float *)b_gpu.contents,
+                                 (const float *)b_auto.contents,
+                                 (size_t)B * N * N) < 1e-5,
+                      "contact 1x%u AUTO tracks the GPU engine", N);
+            }
+        }
+    }
+
+    bm_gpu_mol_free(e_auto);
+    bm_gpu_mol_free(e_gpu);
+    bm_gpu_mol_free(e_cpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2107,6 +2283,7 @@ int main(int argc, char **argv)
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_shared_handle_tsan(dev, q);
             test_hw_audit_hardening(dev, q);
+            test_hw_auto_kabsch_contact_route(dev, q);
         } else {
             test_validation_and_priority();
             test_cpu_sasa();
