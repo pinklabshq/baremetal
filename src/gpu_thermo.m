@@ -5825,6 +5825,32 @@ bm_status bm_gpu_thermo_radiosity_f32_encode(
 // Synchronous Whole-Machine Operations (AUTO / GPU / CPU / HETERO)
 // ---------------------------------------------------------------------------
 
+// AUTO cuts. The GPU arm pays one command buffer per call, so its per-call
+// floor (0.15-0.6 ms of launch plus synchronisation, measured flat from batch 8
+// to batch 8192) is amortised only once the batch work grows past it; below
+// that the multi-threaded CPU arm wins. Each cut is therefore keyed on the work
+// the CPU arm actually pays per batch item, and set so that every shape it moves
+// to the CPU arm leads the GPU arm by at least 1.5x on the machine as measured.
+// The CPU arms lose ground as the machine fills up, so these are the
+// conservative ends of the measured crossovers, not their midpoints.
+// The stiff 0D reactor keeps its 271494f cut: its two arms disagree by up to
+// 7.2e3 K on compositions outside the range the engine documents, so moving more
+// of its calls to the CPU arm would change answers, not just timings.
+#define TH_AUTO_GIBBS_WORK_MAX   240000ull // batch * (n_elems + 2) * iterations
+#define TH_AUTO_VLE_WORK_MAX      240000ull // batch * iterations
+#define TH_AUTO_TRANSPORT_WORK_MAX 65536ull // batch * n_species^2
+#define TH_AUTO_CHEM_WORK_MAX     40960ull // batch * n_rxns
+
+// Iteration budget for the two iterative arms. A caller-lowered cap does not
+// shrink the work the solvers do: 20x and 160x caps measure the same iteration
+// count and the same runtime, because the solvers converge (or stall) well below
+// either. The cap is floored at its documented default so a low cap cannot pull
+// a batch onto the CPU arm on the strength of iterations that never happen.
+static uint64_t th_iters_budget(uint32_t cap, uint32_t dflt)
+{
+    return (uint64_t)(cap > dflt ? cap : dflt);
+}
+
 // 1. Synchronous VLE Flash
 bm_status bm_gpu_thermo_vle_flash_f32(
     bm_gpu_thermo *ctx, bm_thermo_buf tc, bm_thermo_buf pc,
@@ -5885,7 +5911,8 @@ bm_status bm_gpu_thermo_vle_flash_f32(
         bm_thermo_mode eff = ctx->mode;
         if (eff == BM_THERMO_AUTO) {
             if (has_priv) eff = BM_THERMO_GPU;
-            else eff = ((uint64_t)B * C >= 1024ull) ? BM_THERMO_GPU : BM_THERMO_CPU;
+            else eff = ((uint64_t)B * th_iters_budget(params->max_iters, 100u) <
+                        TH_AUTO_VLE_WORK_MAX) ? BM_THERMO_CPU : BM_THERMO_GPU;
         }
         if (eff == BM_THERMO_CPU) {
             return bm_cpu_thermo_vle_flash_f32(
@@ -6063,7 +6090,8 @@ bm_status bm_gpu_thermo_chem_rates_f32(
         bm_thermo_mode eff = ctx->mode;
         if (eff == BM_THERMO_AUTO) {
             if (has_priv) eff = BM_THERMO_GPU;
-            else eff = ((uint64_t)B * R >= 8192ull) ? BM_THERMO_GPU : BM_THERMO_CPU;
+            else eff = (((uint64_t)B * R < TH_AUTO_CHEM_WORK_MAX)
+                        ? BM_THERMO_CPU : BM_THERMO_GPU);
         }
         if (eff == BM_THERMO_CPU) {
             return bm_cpu_thermo_chem_rates_f32(
@@ -6415,7 +6443,8 @@ bm_status bm_gpu_thermo_transport_f32(
         bm_thermo_mode eff = ctx->mode;
         if (eff == BM_THERMO_AUTO) {
             if (has_priv) eff = BM_THERMO_GPU;
-            else eff = ((uint64_t)B * K * K >= 16384ull) ? BM_THERMO_GPU : BM_THERMO_CPU;
+            else eff = (((uint64_t)B * K * K < TH_AUTO_TRANSPORT_WORK_MAX)
+                        ? BM_THERMO_CPU : BM_THERMO_GPU);
         }
         if (eff == BM_THERMO_CPU) {
             return bm_cpu_thermo_transport_f32(
@@ -6576,7 +6605,9 @@ bm_status bm_gpu_thermo_gibbs_eq_f32(
         bm_thermo_mode eff = ctx->mode;
         if (eff == BM_THERMO_AUTO) {
             if (has_priv) eff = BM_THERMO_GPU;
-            else eff = ((uint64_t)B * K >= 1024ull) ? BM_THERMO_GPU : BM_THERMO_CPU;
+            else eff = (((uint64_t)B * (E + 2u) *
+                         th_iters_budget(params->max_iters, 80u) <
+                         TH_AUTO_GIBBS_WORK_MAX) ? BM_THERMO_CPU : BM_THERMO_GPU);
         }
         if (eff == BM_THERMO_CPU) {
             return bm_cpu_thermo_gibbs_eq_f32(
