@@ -31,6 +31,9 @@ if(BM_SANITIZE)
   add_link_options(${BM_SANITIZE_FLAGS})
 endif()
 
+set(CMAKE_LINK_DEPENDS_NO_SHARED ON CACHE BOOL
+  "Do not relink executables when only the shared library they link changed")
+
 # One line per library source file.
 set(BAREMETAL_SOURCES
   src/device.m

@@ -72,6 +72,10 @@ library with `otool` to check that every counter read sits behind an `isb`, and
 skips when `otool` is missing.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
 the tests that parse untrusted bytes prove they read nothing unchecked.
+After an edit to the library alone, a rebuild relinks only the library, since
+`bm` and the tests load it at run time. A symbol removed from it then fails
+when a program starts instead of at link time; `-DCMAKE_LINK_DEPENDS_NO_SHARED=OFF`
+brings back the relinks.
 
 ## Use
 
