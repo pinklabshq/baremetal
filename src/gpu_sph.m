@@ -43,7 +43,34 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_sph_neighbor_query_range(
 #define SPH_HETERO_HYSTERESIS 0.02
 #define SPH_HETERO_MIN_FRAC 0.08
 #define SPH_HETERO_MAX_FRAC 0.96
-#define SPH_AUTO_GPU_MIN_WORK 4096ull
+// Per operation, in that operation's own work unit; there is no shared default.
+// The GPU pays a 90-350 us submit and wait per call, and how much particle work
+// that is worth differs by operation: build_grid is a Morton sort, which the CPU
+// wins per particle by 5-10x while the cores are quiet, while the neighbour loops
+// trade places near n = 8192 and the multi-substep integrators near 4096-16384.
+// Every cut here also has to hold when the machine's cores are busy, which is
+// where the quiet-load crossings stop being the answer: as load rises the CPU
+// arms lose from n = 4096 up on density_pressure (1.24x), forces (1.25x) and
+// dfsph_step (1.9x), so those three keep main's cut and none of their rows moves.
+// Only build_grid and wcsph_step move.
+#define SPH_AUTO_GRID_MIN_WORK 20000ull
+#define SPH_AUTO_DENSITY_MIN_WORK 4096ull
+#define SPH_AUTO_FORCES_MIN_WORK 4096ull
+#define SPH_AUTO_WCSPH_MIN_WORK 16384ull
+#define SPH_AUTO_DFSPH_MIN_WORK 4096ull
+#define SPH_AUTO_QUERY_MIN_WORK 4096ull
+// Main's one shared cut (271494f: `work < 4096 -> CPU`). It no longer chooses the
+// route; it is where the thread hint turns on, because at or above it a call is a
+// row this branch newly moved onto the CPU. Below it main already ran the CPU, so
+// the caller's thread count and the old code path are kept.
+//
+// The hint is per operation, and only where one thread also produces the same
+// bytes: build_grid (n = 16384: 139 us on one thread against 744 us pooled) and
+// wcsph_step (711 against 1256) take it. Neighbor_query does not - at n = 1024,
+// K = 4 its CPU output differs between one thread and the pool, so its rows keep
+// the caller's thread count - and the three operations that no longer move keep
+// it too.
+#define SPH_AUTO_ONE_THREAD_WORK 4096ull
 #define SPH_DEFAULT_GAMMA 7.0f
 #define SPH_DEFAULT_OMEGA 0.5f
 #define SPH_DEFAULT_ETA 1.0e-3f
@@ -2548,14 +2575,26 @@ static uint32_t compute_aligned_gpu_count(uint32_t total, uint64_t align,
     return (uint32_t)g;
 }
 
-static bm_sph_mode resolve_mode(bm_gpu_sph *eng, int any_priv, uint64_t work)
+static bm_sph_mode resolve_mode(bm_gpu_sph *eng, int any_priv, uint64_t work,
+                                uint64_t min_gpu_work)
 {
     if (eng->mode == BM_SPH_CPU) return BM_SPH_CPU;
     if (eng->mode == BM_SPH_GPU) return BM_SPH_GPU;
     if (eng->mode == BM_SPH_HETERO) return BM_SPH_HETERO;
     if (any_priv) return BM_SPH_GPU;
-    if (work < SPH_AUTO_GPU_MIN_WORK) return BM_SPH_CPU;
+    if (work < min_gpu_work) return BM_SPH_CPU;
     return BM_SPH_GPU;
+}
+
+// Thread count for a call AUTO resolved to the CPU: one thread for the operations
+// that hold at one thread and only for the rows this branch moved there. Below
+// main's cut the caller's own count is kept and the call is the old path.
+static uint32_t auto_cpu_threads(bm_gpu_sph *eng, int hint, uint64_t work,
+                                 uint32_t requested)
+{
+    if (hint && eng->mode == BM_SPH_AUTO && work >= SPH_AUTO_ONE_THREAD_WORK)
+        return 1u;
+    return requested;
 }
 
 bm_status bm_gpu_sph_create(void *device, void *queue, bm_sph_mode mode,
@@ -4487,14 +4526,18 @@ bm_status bm_gpu_sph_build_grid_f32(bm_gpu_sph *ctx, void *pos_mass_in_buf,
             any_priv) {
             return BM_ERR_ARG;
         }
-        const bm_sph_mode eff = resolve_mode(ctx, any_priv, (uint64_t)params->n);
+        const uint64_t work = (uint64_t)params->n;
+        const bm_sph_mode eff =
+            resolve_mode(ctx, any_priv, work, SPH_AUTO_GRID_MIN_WORK);
         if (eff == BM_SPH_CPU) {
+            bm_sph_build_grid_params thr = *params;
+            thr.threads = auto_cpu_threads(ctx, 1, work, params->threads);
             return bm_cpu_sph_build_grid_f32(
                 (const float *)pi.contents,
                 vi != nil ? (const float *)vi.contents : NULL,
                 oi != nil ? (const uint32_t *)oi.contents : NULL,
                 (float *)po.contents, vo != nil ? (float *)vo.contents : NULL,
-                (uint32_t *)oo.contents, (uint32_t *)cr.contents, params, info);
+                (uint32_t *)oo.contents, (uint32_t *)cr.contents, &thr, info);
         }
 
         pthread_mutex_lock(&ctx->lock);
@@ -4581,12 +4624,16 @@ bm_status bm_gpu_sph_density_pressure_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
             any_priv) {
             return BM_ERR_ARG;
         }
-        const bm_sph_mode eff = resolve_mode(ctx, any_priv, (uint64_t)params->n);
+        const uint64_t work = (uint64_t)params->n;
+        const bm_sph_mode eff =
+            resolve_mode(ctx, any_priv, work, SPH_AUTO_DENSITY_MIN_WORK);
         if (eff == BM_SPH_CPU) {
+            bm_sph_density_params thr = *params;
+            thr.threads = auto_cpu_threads(ctx, 0, work, params->threads);
             return bm_cpu_sph_density_pressure_f32(
                 (const float *)pm.contents, (const uint32_t *)cr.contents,
                 (float *)ro.contents, po != nil ? (float *)po.contents : NULL,
-                params, info);
+                &thr, info);
         }
 
         pthread_mutex_lock(&ctx->lock);
@@ -4799,12 +4846,16 @@ bm_status bm_gpu_sph_forces_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
             any_priv) {
             return BM_ERR_ARG;
         }
-        const bm_sph_mode eff = resolve_mode(ctx, any_priv, (uint64_t)params->n);
+        const uint64_t work = (uint64_t)params->n;
+        const bm_sph_mode eff =
+            resolve_mode(ctx, any_priv, work, SPH_AUTO_FORCES_MIN_WORK);
         if (eff == BM_SPH_CPU) {
+            bm_sph_forces_params thr = *params;
+            thr.threads = auto_cpu_threads(ctx, 0, work, params->threads);
             return bm_cpu_sph_forces_f32(
                 (const float *)pm.contents, (const float *)vb.contents,
                 (const float *)rb.contents, (const float *)pb.contents,
-                (const uint32_t *)cr.contents, (float *)ao.contents, params,
+                (const uint32_t *)cr.contents, (float *)ao.contents, &thr,
                 info);
         }
 
@@ -5133,14 +5184,18 @@ bm_status bm_gpu_sph_wcsph_step_f32(bm_gpu_sph *ctx, void *pos_mass_in_buf,
             any_priv) {
             return BM_ERR_ARG;
         }
-        const bm_sph_mode eff = resolve_mode(
-            ctx, any_priv, (uint64_t)params->n * (uint64_t)params->n_substeps);
+        const uint64_t work =
+            (uint64_t)params->n * (uint64_t)params->n_substeps;
+        const bm_sph_mode eff =
+            resolve_mode(ctx, any_priv, work, SPH_AUTO_WCSPH_MIN_WORK);
         if (eff == BM_SPH_CPU) {
+            bm_sph_wcsph_params thr = *params;
+            thr.threads = auto_cpu_threads(ctx, 1, work, params->threads);
             return bm_cpu_sph_wcsph_step_f32(
                 (const float *)pi.contents, (const float *)vi.contents,
                 (float *)po.contents, (float *)vo.contents,
                 ro != nil ? (float *)ro.contents : NULL,
-                oo != nil ? (uint32_t *)oo.contents : NULL, params, info);
+                oo != nil ? (uint32_t *)oo.contents : NULL, &thr, info);
         }
 
         pthread_mutex_lock(&ctx->lock);
@@ -5212,14 +5267,18 @@ bm_status bm_gpu_sph_dfsph_step_f32(bm_gpu_sph *ctx, void *pos_mass_in_buf,
             any_priv) {
             return BM_ERR_ARG;
         }
-        const bm_sph_mode eff = resolve_mode(
-            ctx, any_priv, (uint64_t)params->n * (uint64_t)params->n_substeps);
+        const uint64_t work =
+            (uint64_t)params->n * (uint64_t)params->n_substeps;
+        const bm_sph_mode eff =
+            resolve_mode(ctx, any_priv, work, SPH_AUTO_DFSPH_MIN_WORK);
         if (eff == BM_SPH_CPU) {
+            bm_sph_dfsph_params thr = *params;
+            thr.threads = auto_cpu_threads(ctx, 0, work, params->threads);
             return bm_cpu_sph_dfsph_step_f32(
                 (const float *)pi.contents, (const float *)vi.contents,
                 (float *)po.contents, (float *)vo.contents,
                 ro != nil ? (float *)ro.contents : NULL,
-                oo != nil ? (uint32_t *)oo.contents : NULL, params, info);
+                oo != nil ? (uint32_t *)oo.contents : NULL, &thr, info);
         }
 
         pthread_mutex_lock(&ctx->lock);
@@ -5328,13 +5387,16 @@ bm_status bm_gpu_sph_neighbor_query_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
         }
         const uint64_t work =
             (uint64_t)params->n * (uint64_t)params->n_channels;
-        const bm_sph_mode eff = resolve_mode(ctx, any_priv, work);
+        const bm_sph_mode eff =
+            resolve_mode(ctx, any_priv, work, SPH_AUTO_QUERY_MIN_WORK);
         if (eff == BM_SPH_CPU) {
+            bm_sph_query_params thr = *params;
+            thr.threads = auto_cpu_threads(ctx, 0, work, params->threads);
             return bm_cpu_sph_neighbor_query_f32(
                 (const float *)pm.contents, (const float *)rb.contents,
                 (const float *)ai.contents, (const uint32_t *)cr.contents,
                 (float *)ao.contents,
-                nc != nil ? (uint32_t *)nc.contents : NULL, params, info);
+                nc != nil ? (uint32_t *)nc.contents : NULL, &thr, info);
         }
 
         pthread_mutex_lock(&ctx->lock);
