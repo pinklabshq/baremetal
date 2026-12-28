@@ -2073,6 +2073,216 @@ static void test_hw_single_cb_encode_canaries(id<MTLDevice> dev,
     bm_gpu_fem_free(gpu);
 }
 
+// AUTO route for the two iterative tet solvers: below FEM_ITER_CPU_MAX_TETS a
+// call must not touch the GPU (gpu_ns stays 0.0) and must return the CPU
+// engine's own bytes; above it the call must commit a command buffer. Route,
+// not timing: nothing here measures how long the two arms take.
+static double rel_l2_f32_f32(const float *a, const float *b, size_t n)
+{
+    double nd = 0.0, na = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double d = (double)a[i] - (double)b[i];
+        nd += d * d;
+        na += (double)a[i] * (double)a[i];
+    }
+    return na > 0.0 ? sqrt(nd / na) : sqrt(nd);
+}
+
+static void route_pcg_case(id<MTLDevice> dev, bm_gpu_fem *a, bm_gpu_fem *cpu,
+                           bm_gpu_fem *gpu, uint32_t n, int expect_cpu)
+{
+    test_mesh m;
+    mesh_build_cube(&m, n, n, n, 1.0f, 0.0, 11u);
+    const size_t x_b = (size_t)m.nv * 3u * 4u;
+    const size_t t_b = (size_t)m.nt * 4u * 4u;
+    const size_t d_b = (size_t)m.nt * 9u * 4u;
+    const size_t v_b = (size_t)m.nt * 4u;
+    const size_t m_b = (size_t)m.nv * 4u;
+    const size_t di_b = (size_t)m.nv * 9u * 4u;
+    float *rhs = (float *)calloc((size_t)m.nv * 3u, 4u);
+    float *diag = (float *)calloc((size_t)m.nv * 9u, 4u);
+    uint8_t *fixed = (uint8_t *)calloc(m.nv, 1u);
+    for (uint32_t v = 0u; v < m.nv; v++) {
+        rhs[3u * v + 1u] = -1.0e-3f * (float)(v % 7u);
+        if (m.x0[3u * v] < 1e-6f) fixed[v] = 1u;
+    }
+    bm_fem_tet_coloring col;
+    CHECK(bm_fem_tet_coloring_build(m.nv, m.nt, m.tets, &col) == BM_OK,
+          "route pcg n=%u coloring", n);
+    id<MTLBuffer> bt = make_sh(dev, m.tets, t_b);
+    id<MTLBuffer> bdm = make_sh(dev, m.dm_inv, d_b);
+    id<MTLBuffer> bvol = make_sh(dev, m.vol, v_b);
+    id<MTLBuffer> bmass = make_sh(dev, m.mass, m_b);
+    id<MTLBuffer> bfx = make_sh(dev, fixed, m.nv);
+    id<MTLBuffer> brhs = make_sh(dev, rhs, x_b);
+    id<MTLBuffer> bdi = make_sh(dev, diag, di_b);
+    id<MTLBuffer> bu = make_sh(dev, NULL, x_b);
+    const bm_fem_material mat = {.mu = 1.0f, .lambda = 1.0f};
+    CHECK(bm_gpu_fem_tet_diag_f32(gpu, m.nv, m.nt, (__bridge void *)bt,
+                                  (__bridge void *)bdm, (__bridge void *)bvol,
+                                  (__bridge void *)bmass, 0.0f, &mat, NULL,
+                                  &col, (__bridge void *)bdi, NULL) == BM_OK,
+          "route pcg n=%u diag", n);
+    float *u_cpu = (float *)malloc(x_b);
+    float *u_auto = (float *)malloc(x_b);
+    bm_fem_pcg_params pp = {.mu = 1.0f,
+                            .lambda = 1.0f,
+                            .alpha_m = 0.0f,
+                            .max_iters = 200u,
+                            .rtol = 1e-5,
+                            .threads = 0u,
+                            .flags = 0u};
+    bm_fem_pcg_info info;
+    CHECK(bm_gpu_fem_tet_pcg_solve_f32(
+              cpu, m.nv, m.nt, (__bridge void *)bt, (__bridge void *)bdm,
+              (__bridge void *)bvol, (__bridge void *)bmass, NULL,
+              (__bridge void *)bfx, NULL, (__bridge void *)brhs,
+              (__bridge void *)bdi, &col, (__bridge void *)bu, &pp, NULL) ==
+              BM_OK,
+          "route pcg n=%u CPU arm", n);
+    memcpy(u_cpu, bu.contents, x_b);
+    memset(&info, 0, sizeof info);
+    CHECK(bm_gpu_fem_tet_pcg_solve_f32(
+              a, m.nv, m.nt, (__bridge void *)bt, (__bridge void *)bdm,
+              (__bridge void *)bvol, (__bridge void *)bmass, NULL,
+              (__bridge void *)bfx, NULL, (__bridge void *)brhs,
+              (__bridge void *)bdi, &col, (__bridge void *)bu, &pp, &info) ==
+              BM_OK,
+          "route pcg n=%u AUTO arm", n);
+    memcpy(u_auto, bu.contents, x_b);
+    if (expect_cpu) {
+        CHECK(info.gpu_ns == 0.0,
+              "pcg nt=%u AUTO must stay on the CPU (gpu_ns=%.1f)", m.nt,
+              info.gpu_ns);
+        CHECK(memcmp(u_auto, u_cpu, x_b) == 0,
+              "pcg nt=%u AUTO output must be the CPU engine's own bytes", m.nt);
+    } else {
+        CHECK(info.gpu_ns > 0.0, "pcg nt=%u AUTO must commit a command buffer",
+              m.nt);
+        CHECK(rel_l2_f32_f32(u_auto, u_cpu, (size_t)m.nv * 3u) < 1e-5,
+              "pcg nt=%u AUTO must agree with the CPU arm", m.nt);
+    }
+    free(u_cpu);
+    free(u_auto);
+    free(rhs);
+    free(diag);
+    free(fixed);
+    bm_fem_tet_coloring_free(&col);
+    mesh_free(&m);
+}
+
+static void route_explicit_case(id<MTLDevice> dev, bm_gpu_fem *a,
+                                bm_gpu_fem *cpu, uint32_t n, int expect_cpu)
+{
+    test_mesh m;
+    mesh_build_cube(&m, n, n, n, 1.0f, 0.0, 13u);
+    const size_t x_b = (size_t)m.nv * 3u * 4u;
+    const size_t t_b = (size_t)m.nt * 4u * 4u;
+    const size_t d_b = (size_t)m.nt * 9u * 4u;
+    const size_t v_b = (size_t)m.nt * 4u;
+    const size_t m_b = (size_t)m.nv * 4u;
+    float *x0 = (float *)malloc(x_b);
+    float *v0 = (float *)calloc((size_t)m.nv * 3u, 4u);
+    uint8_t *fixed = (uint8_t *)calloc(m.nv, 1u);
+    memcpy(x0, m.x0, x_b);
+    for (uint32_t v = 0u; v < m.nv; v++) {
+        if (m.x0[3u * v] < 1e-6f) fixed[v] = 1u;
+    }
+    bm_fem_tet_coloring col;
+    CHECK(bm_fem_tet_coloring_build(m.nv, m.nt, m.tets, &col) == BM_OK,
+          "route explicit n=%u coloring", n);
+    id<MTLBuffer> bt = make_sh(dev, m.tets, t_b);
+    id<MTLBuffer> bdm = make_sh(dev, m.dm_inv, d_b);
+    id<MTLBuffer> bvol = make_sh(dev, m.vol, v_b);
+    id<MTLBuffer> bmass = make_sh(dev, m.mass, m_b);
+    id<MTLBuffer> bfx = make_sh(dev, fixed, m.nv);
+    id<MTLBuffer> bx = make_sh(dev, x0, x_b);
+    id<MTLBuffer> bv = make_sh(dev, v0, x_b);
+    bm_fem_explicit_params ep = {.mu = 1.0f,
+                                 .lambda = 1.0f,
+                                 .dt = 1.0e-4f,
+                                 .damping = 0.0f,
+                                 .gx = 0.0f,
+                                 .gy = -9.81f,
+                                 .gz = 0.0f,
+                                 .n_steps = 16u,
+                                 .threads = 0u,
+                                 .flags = 0u};
+    float *x_cpu = (float *)malloc(x_b);
+    float *x_auto = (float *)malloc(x_b);
+    bm_fem_explicit_info info;
+    CHECK(bm_gpu_fem_tet_explicit_steps_f32(
+              cpu, m.nv, m.nt, (__bridge void *)bt, (__bridge void *)bdm,
+              (__bridge void *)bvol, (__bridge void *)bmass, NULL,
+              (__bridge void *)bfx, NULL, &col, (__bridge void *)bx,
+              (__bridge void *)bv, NULL, &ep, NULL) == BM_OK,
+          "route explicit n=%u CPU arm", n);
+    memcpy(x_cpu, bx.contents, x_b);
+    // x_io and v_io are updated in place, so the AUTO arm has to start from the
+    // same state the CPU arm started from.
+    memcpy(bx.contents, x0, x_b);
+    memcpy(bv.contents, v0, x_b);
+    memset(&info, 0, sizeof info);
+    CHECK(bm_gpu_fem_tet_explicit_steps_f32(
+              a, m.nv, m.nt, (__bridge void *)bt, (__bridge void *)bdm,
+              (__bridge void *)bvol, (__bridge void *)bmass, NULL,
+              (__bridge void *)bfx, NULL, &col, (__bridge void *)bx,
+              (__bridge void *)bv, NULL, &ep, &info) == BM_OK,
+          "route explicit n=%u AUTO arm", n);
+    memcpy(x_auto, bx.contents, x_b);
+    if (expect_cpu) {
+        CHECK(info.gpu_ns == 0.0,
+              "explicit nt=%u AUTO must stay on the CPU (gpu_ns=%.1f)", m.nt,
+              info.gpu_ns);
+        CHECK(memcmp(x_auto, x_cpu, x_b) == 0,
+              "explicit nt=%u AUTO output must be the CPU engine's own bytes",
+              m.nt);
+    } else {
+        CHECK(info.gpu_ns > 0.0,
+              "explicit nt=%u AUTO must commit a command buffer", m.nt);
+        CHECK(rel_l2_f32_f32(x_auto, x_cpu, (size_t)m.nv * 3u) < 1e-4,
+              "explicit nt=%u AUTO must agree with the CPU arm", m.nt);
+    }
+    free(x0);
+    free(v0);
+    free(fixed);
+    free(x_cpu);
+    free(x_auto);
+    bm_fem_tet_coloring_free(&col);
+    mesh_free(&m);
+}
+
+static void test_hw_auto_iter_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_fem *a = NULL, *cpu = NULL, *gpu = NULL;
+    char msg[256];
+    CHECK(bm_gpu_fem_create((__bridge void *)dev, (__bridge void *)q, BM_FEM_AUTO,
+                            &a, msg, sizeof msg) == BM_OK,
+          "iter route create AUTO: %s", msg);
+    CHECK(bm_gpu_fem_create((__bridge void *)dev, (__bridge void *)q, BM_FEM_CPU,
+                            &cpu, msg, sizeof msg) == BM_OK,
+          "iter route create CPU: %s", msg);
+    CHECK(bm_gpu_fem_create((__bridge void *)dev, (__bridge void *)q, BM_FEM_GPU,
+                            &gpu, msg, sizeof msg) == BM_OK,
+          "iter route create GPU: %s", msg);
+    if (a == NULL || cpu == NULL || gpu == NULL) {
+        if (a != NULL) bm_gpu_fem_free(a);
+        if (cpu != NULL) bm_gpu_fem_free(cpu);
+        if (gpu != NULL) bm_gpu_fem_free(gpu);
+        return;
+    }
+    // 13^3 = 10,985 tets is under the bound and 14^3 = 13,720 is over it, so
+    // the pair brackets the cut from both sides; 16^3 and 18^3 are well past it.
+    route_pcg_case(dev, a, cpu, gpu, 13u, 1);
+    route_pcg_case(dev, a, cpu, gpu, 14u, 0);
+    route_pcg_case(dev, a, cpu, gpu, 18u, 0);
+    route_explicit_case(dev, a, cpu, 12u, 1);
+    route_explicit_case(dev, a, cpu, 14u, 0);
+    bm_gpu_fem_free(a);
+    bm_gpu_fem_free(cpu);
+    bm_gpu_fem_free(gpu);
+}
+
 // 4-Caller Shared-Handle GPU + HETERO TSan Stress
 typedef struct gpu_tsan_arg {
     bm_gpu_fem *ctx;
@@ -2191,6 +2401,7 @@ static void run_hw(void)
         test_hw_gpu_and_private_matrix(dev, q);
         test_hw_extreme_hetero_splits(dev, q);
         test_hw_single_cb_encode_canaries(dev, q);
+        test_hw_auto_iter_route(dev, q);
         test_hw_tsan_stress(dev, q);
     }
 }
