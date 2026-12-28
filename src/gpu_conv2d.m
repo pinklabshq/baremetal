@@ -991,6 +991,18 @@ static NSString *build_dw_msl(int is_f16, uint32_t fixed_k, bm_conv2d_act act)
 // GPU Plan Structure
 // ---------------------------------------------------------------------------
 
+// AUTO's CPU arm. Below the GPU dispatch floor the paired CPU plan is 3-1000x
+// faster, but only on the shapes whose CPU path vectorises: grouped and
+// depthwise convolutions, and a 1x1 or 3x3/5x5 with too few input channels,
+// go through CPU code that loses to a 100 us GPU dispatch at every size tested.
+// The flop cut (5e6) leaves an 8x margin on the widest shape that moves to the
+// CPU arm in the routing sweep, so the load-dependent CPU pool wake (5 us idle,
+// 100-300 us under load) cannot turn one of these rows into a loss.
+#define CONV2D_AUTO_CPU_TINY_FLOPS 1.0e5
+#define CONV2D_AUTO_CPU_MAX_FLOPS 5.0e6
+#define CONV2D_AUTO_CPU_MIN_CI_1X1 8u
+#define CONV2D_AUTO_CPU_MIN_CI 16u
+
 typedef enum gpu_exec_path {
     GPU_PATH_DIRECT_1X1 = 0,
     GPU_PATH_DEPTHWISE = 1,
@@ -1138,6 +1150,24 @@ static gpu_exec_path pick_gpu_path(const bm_conv2d_desc *d, uint32_t ho,
         return GPU_PATH_WINO2;
     }
     return GPU_PATH_IMPLICIT_GEMM;
+}
+
+// 1 when AUTO should run the paired CPU plan instead of the GPU. Keyed on the
+// plan's flop estimate and on the shape terms that decide whether the CPU plan
+// has a vectorised path for it.
+static int auto_prefers_cpu(const bm_gpu_conv2d *plan)
+{
+    const bm_conv2d_desc *d = &plan->desc;
+    if (plan->total_flops < CONV2D_AUTO_CPU_TINY_FLOPS) {
+        return 1;
+    }
+    if (d->groups != 1u || plan->total_flops >= CONV2D_AUTO_CPU_MAX_FLOPS) {
+        return 0;
+    }
+    if (d->kh == 1u && d->kw == 1u) {
+        return d->ci >= CONV2D_AUTO_CPU_MIN_CI_1X1;
+    }
+    return d->ci >= CONV2D_AUTO_CPU_MIN_CI;
 }
 
 static uint32_t compute_wino_p_chunk(uint32_t total_p, uint32_t slices,
@@ -2021,8 +2051,10 @@ bm_status bm_gpu_conv2d_run(bm_gpu_conv2d *plan, void *in_buf, void *w_buf,
         uint32_t total_rows = plan->desc.n * plan->ho;
         bm_conv2d_mode eff_mode = mode;
         if (eff_mode == BM_CONV2D_AUTO) {
-            if (any_private || plan->path == GPU_PATH_DEPTHWISE ||
-                plan->total_flops < 1.5e9 || total_rows < 32u) {
+            if (!any_private && auto_prefers_cpu(plan)) {
+                eff_mode = BM_CONV2D_CPU;
+            } else if (any_private || plan->path == GPU_PATH_DEPTHWISE ||
+                       plan->total_flops < 1.5e9 || total_rows < 32u) {
                 eff_mode = BM_CONV2D_GPU;
             } else {
                 eff_mode = BM_CONV2D_HETERO;
