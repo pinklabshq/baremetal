@@ -86,6 +86,12 @@ bm_cpu_geo_kirchhoff_zrange_f32(const bm_geo_kirchhoff_desc *desc,
 
 #define GEO_SPIN_TIMEOUT_NS 60000000000ull
 #define GEO_AUTO_MIN_GPU_WORK 250000.0
+// The sweep loop is encoded in segments so the host can read the converged
+// flag back between them and stop encoding the rest of max_iters. A converged
+// sweep still costs three empty grid launches, so the cap on the segment size
+// bounds how many no-ops a late convergence can pay for.
+#define GEO_EIK_SEG_FIRST 8u
+#define GEO_EIK_SEG_MAX 512u
 #define GEO_HETERO_CAL_CALLS 4u
 #define GEO_HETERO_RATE_WEIGHT 0.5
 #define GEO_HETERO_SNAP_RATIO 1.35
@@ -3582,10 +3588,29 @@ static bm_status encode_rtm(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
     return BM_OK;
 }
 
+// Iteration cap for the eikonal sweep: explicit from the descriptor, otherwise
+// two sweeps per brick face plus a small pad, capped at 512.
+static uint32_t eikonal_max_iters(const bm_geo_eikonal_desc *d, uint32_t nbx,
+                                  uint32_t nby, uint32_t nbz)
+{
+    uint32_t max_it = d->max_iters;
+    if (max_it == 0u) {
+        max_it = (nbx + nby + nbz) * 2u + 8u;
+        if (max_it > 512u) max_it = 512u;
+    }
+    return max_it;
+}
+
+// One command buffer's worth of an eikonal solve: the sweep range [it_begin,
+// it_end). `first` emits the setup kernels (state, sources, brick arming) and
+// `last` emits the tail (statistics and the check flag that keeps the final
+// delta). A converged sweep is a no-op, so splitting the range across command
+// buffers cannot change the field.
 static bm_status encode_eikonal(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                                 BmGeoScratch *sc, const geo_call *call,
                                 int want_stats, id<MTLBuffer> sum_b,
-                                size_t sum_off)
+                                size_t sum_off, uint32_t it_begin,
+                                uint32_t it_end, int first, int last)
 {
     const bm_geo_eikonal_desc *d = (const bm_geo_eikonal_desc *)call->desc;
     geo_gpu_cache *c = ctx->cache;
@@ -3619,26 +3644,9 @@ static bm_status encode_eikonal(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    enc_init_state(enc, c, sc->_state);
-    enc_val_f32(enc, c, call->buf[0], call->off[0], ncells, 2u, 0.0f,
-                sc->_state);
-    enc_val_xyz(enc, c, call->buf[1], call->off[1], d->n_src, d->nx, d->ny,
-                d->nz, sc->_state);
-    if (call->buf[2] != nil) {
-        enc_val_f32(enc, c, call->buf[2], call->off[2], d->n_src, 3u, 0.0f,
-                    sc->_state);
-    }
-
     id<MTLBuffer> pin_b = sc->_priv[GEO_SC_RTM_SP];
     id<MTLBuffer> act_b = sc->_priv[GEO_SC_RTM_SC];
     id<MTLBuffer> ind_b = sc->_priv[GEO_SC_RTM_RP];
-    enc_zero_u32(enc, c, act_b, 0u, nbricks);
-
-    [enc setBuffer:call->buf[3] offset:call->off[3] atIndex:0u];
-    [enc setBuffer:pin_b offset:0u atIndex:1u];
-    [enc setBuffer:sc->_state offset:0u atIndex:2u];
-    [enc setBytes:&ncells length:sizeof ncells atIndex:3u];
-    disp_1d(enc, c->eik_init_vol, ncells, 256u);
 
     const float tol = d->tol > 0.0f ? d->tol : 1.0e-5f;
     const uint32_t nb_flag =
@@ -3660,32 +3668,47 @@ static bm_status encode_eikonal(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                 1.0f / (d->dy * d->dy),
                 1.0f / (d->dz * d->dz),
                 tol};
-    [enc setBuffer:call->buf[0] offset:call->off[0] atIndex:0u];
-    [enc setBuffer:call->buf[1] offset:call->off[1] atIndex:1u];
-    [enc setBuffer:call->buf[2] != nil ? call->buf[2] : c->ro_dummy
-            offset:call->buf[2] != nil ? call->off[2] : 0u
-           atIndex:2u];
-    [enc setBuffer:call->buf[3] offset:call->off[3] atIndex:3u];
-    [enc setBuffer:pin_b offset:0u atIndex:4u];
-    [enc setBuffer:act_b offset:0u atIndex:5u];
-    [enc setBuffer:sc->_state offset:0u atIndex:6u];
-    [enc setBytes:&EP length:sizeof EP atIndex:7u];
-    disp_1d_exact(enc, c->eik_init_src, d->n_src, 256u);
 
-    [enc setComputePipelineState:c->eik_arm];
-    [enc setBuffer:sc->_state offset:0u atIndex:0u];
-    [enc setBuffer:ind_b offset:0u atIndex:1u];
-    [enc setBytes:&EP length:sizeof EP atIndex:2u];
-    [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+    if (first) {
+        enc_init_state(enc, c, sc->_state);
+        enc_val_f32(enc, c, call->buf[0], call->off[0], ncells, 2u, 0.0f,
+                    sc->_state);
+        enc_val_xyz(enc, c, call->buf[1], call->off[1], d->n_src, d->nx, d->ny,
+                    d->nz, sc->_state);
+        if (call->buf[2] != nil) {
+            enc_val_f32(enc, c, call->buf[2], call->off[2], d->n_src, 3u, 0.0f,
+                        sc->_state);
+        }
 
-    uint32_t max_it = d->max_iters;
-    if (max_it == 0u) {
-        max_it = (nbx + nby + nbz) * 2u + 8u;
-        if (max_it > 512u) max_it = 512u;
+        enc_zero_u32(enc, c, act_b, 0u, nbricks);
+
+        [enc setBuffer:call->buf[3] offset:call->off[3] atIndex:0u];
+        [enc setBuffer:pin_b offset:0u atIndex:1u];
+        [enc setBuffer:sc->_state offset:0u atIndex:2u];
+        [enc setBytes:&ncells length:sizeof ncells atIndex:3u];
+        disp_1d(enc, c->eik_init_vol, ncells, 256u);
+
+        [enc setBuffer:call->buf[0] offset:call->off[0] atIndex:0u];
+        [enc setBuffer:call->buf[1] offset:call->off[1] atIndex:1u];
+        [enc setBuffer:call->buf[2] != nil ? call->buf[2] : c->ro_dummy
+                offset:call->buf[2] != nil ? call->off[2] : 0u
+               atIndex:2u];
+        [enc setBuffer:call->buf[3] offset:call->off[3] atIndex:3u];
+        [enc setBuffer:pin_b offset:0u atIndex:4u];
+        [enc setBuffer:act_b offset:0u atIndex:5u];
+        [enc setBuffer:sc->_state offset:0u atIndex:6u];
+        [enc setBytes:&EP length:sizeof EP atIndex:7u];
+        disp_1d_exact(enc, c->eik_init_src, d->n_src, 256u);
+
+        [enc setComputePipelineState:c->eik_arm];
+        [enc setBuffer:sc->_state offset:0u atIndex:0u];
+        [enc setBuffer:ind_b offset:0u atIndex:1u];
+        [enc setBytes:&EP length:sizeof EP atIndex:2u];
+        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
     }
 
-    for (uint32_t it = 0u; it < max_it; it++) {
+    for (uint32_t it = it_begin; it < it_end; it++) {
         for (uint32_t col = 0u; col < 2u; col++) {
             EP.color = col;
             EP.flags = nb_flag;
@@ -3700,7 +3723,7 @@ static bm_status encode_eikonal(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                                    indirectBufferOffset:0u
                                   threadsPerThreadgroup:MTLSizeMake(8u, 8u, 4u)];
         }
-        EP.flags = (it + 1u == max_it) ? 2u : 0u;
+        EP.flags = (last && it + 1u == it_end) ? 2u : 0u;
         [enc setComputePipelineState:c->eik_check];
         [enc setBuffer:sc->_state offset:0u atIndex:0u];
         [enc setBuffer:ind_b offset:0u atIndex:1u];
@@ -3709,16 +3732,88 @@ static bm_status encode_eikonal(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
             threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
     }
 
-    if (want_stats || sum_b != nil) {
-        enc_scan_max(enc, c, call->buf[3], call->off[3], ncells, 0u,
-                     sc->_state);
-        enc_write_summary(enc, c, sc->_state, sum_b, sum_off, GEO_OP_EIKONAL);
-    } else {
-        enc_val_f32(enc, c, call->buf[3], call->off[3], ncells, 0u, 0.0f,
-                    sc->_state);
+    if (last) {
+        if (want_stats || sum_b != nil) {
+            enc_scan_max(enc, c, call->buf[3], call->off[3], ncells, 0u,
+                         sc->_state);
+            enc_write_summary(enc, c, sc->_state, sum_b, sum_off,
+                              GEO_OP_EIKONAL);
+        } else {
+            enc_val_f32(enc, c, call->buf[3], call->off[3], ncells, 0u, 0.0f,
+                        sc->_state);
+        }
     }
     [enc endEncoding];
     return BM_OK;
+}
+
+// Eikonal on the GPU, one command buffer per segment of sweeps, so the host can
+// read geo_eik_check's converged flag back and stop encoding the rest of
+// max_iters. The sweeps are no-ops past convergence, so the field, the reported
+// iteration count and the final delta are the ones encoding everything gave.
+static bm_status run_gpu_eikonal_locked(bm_gpu_geo *ctx, const geo_call *call,
+                                        int force_ts, void *info,
+                                        double *gpu_ns,
+                                        gpu_geo_state *state_out,
+                                        uint64_t *t_done)
+{
+    BmGeoScratch *sc = ctx->sync_scratch;
+    const bm_geo_eikonal_desc *d = (const bm_geo_eikonal_desc *)call->desc;
+    const uint32_t nbx = (d->nx + 7u) >> 3;
+    const uint32_t nby = (d->ny + 7u) >> 3;
+    const uint32_t nbz = (d->nz + 7u) >> 3;
+    const uint32_t max_it = eikonal_max_iters(d, nbx, nby, nbz);
+    const int want_stats = (info != NULL);
+    const int want_ts = (force_ts != 0 || info != NULL);
+
+    *gpu_ns = 0.0;
+    uint32_t it_begin = 0u;
+    uint32_t seg = GEO_EIK_SEG_FIRST;
+    int finished = 0;
+
+    while (it_begin < max_it) {
+        uint32_t it_end = it_begin + seg;
+        if (it_end < it_begin || it_end > max_it) it_end = max_it;
+        const int last = (it_end == max_it) ? 1 : 0;
+
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) return BM_ERR_METAL;
+        bm_status st = encode_eikonal(ctx, cb, sc, call, want_stats, nil, 0u,
+                                      it_begin, it_end, it_begin == 0u, last);
+        if (st != BM_OK) return st;
+
+        double seg_ns = 0.0;
+        st = commit_and_wait_locked(ctx, cb, force_ts,
+                                    want_ts ? &seg_ns : NULL, t_done);
+        if (st != BM_OK) return st;
+        if (want_ts) *gpu_ns += seg_ns;
+
+        finished = last;
+        it_begin = it_end;
+        if (last) break;
+        if (((const gpu_geo_state *)sc->_state.contents)->converged != 0u) {
+            break;
+        }
+        seg *= 2u;
+        if (seg > GEO_EIK_SEG_MAX) seg = GEO_EIK_SEG_MAX;
+    }
+
+    if (!finished) {
+        // Converged inside a segment: the statistics still have to run.
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) return BM_ERR_METAL;
+        bm_status st = encode_eikonal(ctx, cb, sc, call, want_stats, nil, 0u,
+                                      it_begin, it_begin, 0, 1);
+        if (st != BM_OK) return st;
+        double seg_ns = 0.0;
+        st = commit_and_wait_locked(ctx, cb, force_ts,
+                                    want_ts ? &seg_ns : NULL, t_done);
+        if (st != BM_OK) return st;
+        if (want_ts) *gpu_ns += seg_ns;
+    }
+
+    memcpy(state_out, sc->_state.contents, sizeof *state_out);
+    return err_to_status(state_out->err);
 }
 
 static bm_status encode_kirchhoff(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
@@ -3861,7 +3956,16 @@ static bm_status encode_op(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
     case GEO_OP_RTM:
         return encode_rtm(ctx, cb, sc, call, want_stats, sum_b, sum_off);
     case GEO_OP_EIKONAL:
-        return encode_eikonal(ctx, cb, sc, call, want_stats, sum_b, sum_off);
+        return encode_eikonal(ctx, cb, sc, call, want_stats, sum_b, sum_off,
+                              0u, eikonal_max_iters(
+                                      (const bm_geo_eikonal_desc *)call->desc,
+                                      (((const bm_geo_eikonal_desc *)call->desc)
+                                               ->nx + 7u) >> 3,
+                                      (((const bm_geo_eikonal_desc *)call->desc)
+                                               ->ny + 7u) >> 3,
+                                      (((const bm_geo_eikonal_desc *)call->desc)
+                                               ->nz + 7u) >> 3),
+                              1, 1);
     default:
         return encode_kirchhoff(ctx, cb, sc, call, 0u, gpu_items, want_stats,
                                 sum_b, sum_off);
@@ -4218,6 +4322,10 @@ static bm_status run_gpu_locked(bm_gpu_geo *ctx, const geo_call *call,
                                 int force_ts, void *info, double *gpu_ns,
                                 gpu_geo_state *state_out, uint64_t *t_done)
 {
+    if (call->op == GEO_OP_EIKONAL) {
+        return run_gpu_eikonal_locked(ctx, call, force_ts, info, gpu_ns,
+                                      state_out, t_done);
+    }
     BmGeoScratch *sc = ctx->sync_scratch;
     id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
     if (cb == nil) return BM_ERR_METAL;
