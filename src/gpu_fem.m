@@ -129,6 +129,16 @@ bm_cpu_fem_tet_diag_sym6_stage(uint32_t n_verts, const uint32_t *tets,
 #define FEM_KPT 5u
 #define FEM_MAX_RED_GROUPS 1024u
 
+// AUTO keeps the iterative tet solvers on the CPU below this tet count. The GPU
+// arm pays one command buffer plus a CPU stiffness sweep per iteration, so at
+// quiet load the two arms meet at 21,000-23,000 tets for pcg and 26,500 for
+// explicit. Under 12 spinners the CPU arm's own pool wake costs it more than
+// the GPU arm pays for its round trip and the meeting point falls to about
+// 13,000 tets, which is the bound that has to hold for every moved row: rows
+// from 4,096 up to 12,288 tets win by 2.4x quiet and 1.1x to 3.5x loaded, and
+// from 13,720 up the two arms flip between the two regimes.
+#define FEM_ITER_CPU_MAX_TETS 12288u
+
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) {
@@ -4465,7 +4475,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32(
 
         const int use_cpu =
             (ctx->mode == BM_FEM_CPU) ||
-            (ctx->mode == BM_FEM_AUTO && !any_priv && n_tets < 4096u);
+            (ctx->mode == BM_FEM_AUTO && !any_priv && n_tets < FEM_ITER_CPU_MAX_TETS);
         if (use_cpu) {
             return bm_cpu_fem_tet_pcg_solve_f32(
                 n_verts, n_tets, (const uint32_t *)tb.contents,
@@ -4911,7 +4921,7 @@ bm_status bm_gpu_fem_tet_explicit_steps_f32(
 
         const int use_cpu =
             (ctx->mode == BM_FEM_CPU) ||
-            (ctx->mode == BM_FEM_AUTO && !any_priv && n_tets < 4096u);
+            (ctx->mode == BM_FEM_AUTO && !any_priv && n_tets < FEM_ITER_CPU_MAX_TETS);
         if (use_cpu) {
             return bm_cpu_fem_tet_explicit_steps_f32(
                 n_verts, n_tets, (const uint32_t *)tb.contents,
