@@ -2035,6 +2035,89 @@ static void test_hw_shared_handle_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_bigint_free(eng);
 }
 
+static void test_hw_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256];
+    bm_gpu_bigint *eng_auto = NULL, *eng_cpu = NULL;
+    CHECK(bm_gpu_bigint_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_BIGINT_AUTO, &eng_auto, msg, sizeof msg) ==
+              BM_OK,
+          "auto route create: %s", msg);
+    CHECK(bm_gpu_bigint_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_BIGINT_CPU, &eng_cpu, msg, sizeof msg) ==
+              BM_OK,
+          "auto route create cpu: %s", msg);
+    if (eng_auto == NULL || eng_cpu == NULL) return;
+
+    // (n_a, n_b, batch, expect_cpu): unequal operands whose smaller side fits the
+    // CPU schoolbook window must take the CPU arm, symmetric large products stay
+    // on the GPU. The route is read from the info the engine reports: gpu_items
+    // is 0 when no command buffer ran for the call.
+    const uint32_t shapes[][4] = {
+        {4096, 2, 16, 1},     // 2 limbs vs 4096: CPU schoolbook (2.8 us vs 2.1 ms)
+        {4096, 2, 1, 1},      // below the old cut already
+        {1, 16384, 4, 1},     // 1 limb
+        {48, 4096, 16, 1},    // exactly the schoolbook limit
+        {4096, 49, 4, 1},     // one limb past the limit, tiny product
+        {32, 32, 64, 1},      // small symmetric product
+        {2048, 2048, 64, 1},  // symmetric, inside the CPU's local NTT band
+        {4096, 4096, 16, 0},  // symmetric but past the CPU's local NTT
+        {96, 4096, 32, 0},    // lopsided past the schoolbook window: GPU
+        {2048, 2048, 16, 1},  // band keeps it: 2^22 products per item, 16 items
+        {1024, 1024, 64, 1},  // band keeps it: 2^20 per item, 64 items
+        {512, 512, 64, 1},    // band keeps it at exactly 2^18 products per item
+        {512, 512, 256, 0},   // 256 items is past the band's pool-task cap
+        {256, 256, 128, 0},   // 2^16 products per item is under the band's floor
+        {200, 200, 4096, 0},  // 4096 items: 3.6x slower on the pooled CPU arm
+        {4096, 2, 256, 1},    // schoolbook keeps 2^13 products per item
+        {64, 64, 2048, 1},    // schoolbook keeps an item of 2^12 up to 2048 items
+        {32, 32, 2048, 0},    // item of 2^10 at batch 2048: past the small-item cap
+        {8, 8, 4096, 0},      // item of 2^6 at batch 4096: 1.2x slower on the CPU
+        {1, 1, 65536, 0},     // one-limb items at batch 65536: 3.0x slower on the CPU
+    };
+    for (size_t s = 0u; s < sizeof shapes / sizeof shapes[0]; s++) {
+        const uint32_t na = shapes[s][0], nb = shapes[s][1],
+                       batch = shapes[s][2];
+        const int want_cpu = (int)shapes[s][3];
+        const uint32_t no = na + nb;
+        const size_t ab = (size_t)batch * na * 4u;
+        const size_t ab_b = (size_t)batch * nb * 4u;
+        const size_t ob = (size_t)batch * no * 4u;
+        id<MTLBuffer> ba = make_shared(dev, ab, NULL);
+        id<MTLBuffer> bb_buf = make_shared(dev, ab_b, NULL);
+        id<MTLBuffer> bo = make_shared(dev, ob, NULL);
+        id<MTLBuffer> bo_cpu = make_shared(dev, ob, NULL);
+        uint64_t rng = 0x1234567890ABCDEFull + (uint64_t)s;
+        fill_rand_u32((uint32_t *)ba.contents, (size_t)batch * na, &rng);
+        fill_rand_u32((uint32_t *)bb_buf.contents, (size_t)batch * nb, &rng);
+        memset(bo.contents, 0xA5, ob);
+        memset(bo_cpu.contents, 0x5A, ob);
+
+        bm_bigint_info info;
+        memset(&info, 0, sizeof info);
+        CHECK(bm_gpu_bigint_mul_u32(eng_auto, bb(ba, 0), na, bb(bb_buf, 0), nb,
+                                    bb(bo, 0), batch, NULL, &info) == BM_OK,
+              "auto mul %u x %u b%u", na, nb, batch);
+        CHECK(bm_gpu_bigint_mul_u32(eng_cpu, bb(ba, 0), na, bb(bb_buf, 0), nb,
+                                    bb(bo_cpu, 0), batch, NULL, NULL) == BM_OK,
+              "cpu mul %u x %u b%u", na, nb, batch);
+        // The product is exact integer arithmetic: every engine writes the same
+        // limbs, so AUTO must match the bytes the CPU arm produced.
+        CHECK(memcmp(bo.contents, bo_cpu.contents, ob) == 0,
+              "auto mul %u x %u b%u differs from the CPU arm", na, nb, batch);
+        if (want_cpu) {
+            CHECK(info.gpu_items == 0u && info.gpu_ns == 0.0,
+                  "auto mul %u x %u b%u took the GPU (gpu_items=%u gpu_ns=%g)",
+                  na, nb, batch, info.gpu_items, info.gpu_ns);
+        } else {
+            CHECK(info.gpu_items > 0u || info.gpu_ns > 0.0,
+                  "auto mul %u x %u b%u took the CPU", na, nb, batch);
+        }
+    }
+    bm_gpu_bigint_free(eng_cpu);
+    bm_gpu_bigint_free(eng_auto);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2047,6 +2130,7 @@ int main(int argc, char **argv)
             id<MTLCommandQueue> q = [dev newCommandQueue];
             test_hw_lifecycle(dev, q);
             test_hw_parity_all_ops(dev, q);
+            test_hw_auto_route(dev, q);
             test_hw_private_matrix(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_single_cb_encode_canaries(dev, q);
