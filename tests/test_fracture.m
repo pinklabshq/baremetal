@@ -1901,6 +1901,131 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_fracture_free(ctx_het);
 }
 
+// AUTO must take the CPU arm below its measured bond crossover and the GPU
+// above it, with n_steps > 0 included in the decision. The route is asserted on
+// info.gpu_ns, which is 0.0 when no command buffer ran, and the CPU-route
+// output is compared against the same call issued in BM_FRACTURE_CPU.
+static void test_hw_peridyn_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = "";
+    bm_gpu_fracture *ctx_auto = NULL, *ctx_cpu = NULL, *ctx_gpu = NULL;
+    CHECK(bm_gpu_fracture_create((__bridge void *)dev, (__bridge void *)q,
+                                 BM_FRACTURE_AUTO, &ctx_auto, msg, sizeof msg) == BM_OK,
+          "route create AUTO");
+    CHECK(bm_gpu_fracture_create((__bridge void *)dev, (__bridge void *)q,
+                                 BM_FRACTURE_CPU, &ctx_cpu, msg, sizeof msg) == BM_OK,
+          "route create CPU");
+    CHECK(bm_gpu_fracture_create((__bridge void *)dev, (__bridge void *)q,
+                                 BM_FRACTURE_GPU, &ctx_gpu, msg, sizeof msg) == BM_OK,
+          "route create GPU");
+    if (ctx_auto == NULL || ctx_cpu == NULL || ctx_gpu == NULL) return;
+
+    // side 6 (216 particles, 648 bonds) with n_steps = 4 is the row the old
+    // n_steps > 0 short-circuit sent to the GPU; side 32 (32768 particles,
+    // 98304 bonds) is above the bond cut and must stay on the GPU.
+    for (int big = 0; big < 2; big++) {
+        const uint32_t side = big ? 32u : 6u;
+        const uint32_t n = side * side * side;
+        const uint32_t steps = big ? 1u : 4u;
+        const float h = 0.25f, del = 2.05f * h;
+
+        id<MTLBuffer> b_xr = mk_sh(dev, (size_t)n * 16u);
+        float *xr = (float *)b_xr.contents;
+        for (uint32_t iz = 0u; iz < side; iz++)
+            for (uint32_t iy = 0u; iy < side; iy++)
+                for (uint32_t ix = 0u; ix < side; ix++) {
+                    const uint32_t id = (iz * side + iy) * side + ix;
+                    xr[4u * id] = (float)ix * h;
+                    xr[4u * id + 1u] = (float)iy * h;
+                    xr[4u * id + 2u] = (float)iz * h;
+                    xr[4u * id + 3u] = h * h * h;
+                }
+        id<MTLBuffer> b_rp = mk_sh(dev, ((size_t)n + 1u) * 4u);
+        uint32_t nb = 0u;
+        CHECK(bm_cpu_fracture_peridyn_build_bonds(xr, n, 3u, del,
+                                                 (uint32_t *)b_rp.contents, NULL,
+                                                 0u, &nb) == BM_OK && nb > 0u,
+              "route bonds query");
+        id<MTLBuffer> b_ci = mk_sh(dev, (size_t)nb * 4u);
+        CHECK(bm_cpu_fracture_peridyn_build_bonds(
+                  xr, n, 3u, del, (uint32_t *)b_rp.contents,
+                  (uint32_t *)b_ci.contents, nb, &nb) == BM_OK,
+              "route bonds fill");
+
+        id<MTLBuffer> b_u0 = mk_sh(dev, (size_t)n * 16u);
+        float *u0 = (float *)b_u0.contents;
+        for (uint32_t i = 0u; i < n; i++) {
+            u0[4u * i] = 0.01f * xr[4u * i];
+            u0[4u * i + 1u] = -0.01f * xr[4u * i + 1u];
+            u0[4u * i + 2u] = 0.005f * xr[4u * i + 2u];
+            u0[4u * i + 3u] = 0.0f;
+        }
+        id<MTLBuffer> b_ua = mk_sh(dev, (size_t)n * 16u);
+        id<MTLBuffer> b_uc = mk_sh(dev, (size_t)n * 16u);
+        id<MTLBuffer> b_va = mk_sh(dev, (size_t)n * 16u);
+        id<MTLBuffer> b_vc = mk_sh(dev, (size_t)n * 16u);
+        id<MTLBuffer> b_ala = mk_sh(dev, (size_t)nb * 4u);
+        id<MTLBuffer> b_alc = mk_sh(dev, (size_t)nb * 4u);
+        id<MTLBuffer> b_fa = mk_sh(dev, (size_t)n * 16u);
+        id<MTLBuffer> b_fc = mk_sh(dev, (size_t)n * 16u);
+        id<MTLBuffer> b_da = mk_sh(dev, (size_t)n * 4u);
+        id<MTLBuffer> b_dc = mk_sh(dev, (size_t)n * 4u);
+
+        // Same material scaling as the Verlet parity test above, so the 4-step
+        // run stays inside its stability limit at this horizon.
+        bm_fracture_peridyn_params prm = {
+            n, nb, 3u, BM_FRACTURE_PD_BOND, 100.0f, 0.3f, del, 1.0f, 0.05f,
+            1.0f, 1e-4f, 0.0f, steps, 0u, 0u};
+
+        memcpy(b_ua.contents, u0, (size_t)n * 16u);
+        memcpy(b_uc.contents, u0, (size_t)n * 16u);
+        memset(b_va.contents, 0, (size_t)n * 16u);
+        memset(b_vc.contents, 0, (size_t)n * 16u);
+        for (uint32_t k = 0u; k < nb; k++) {
+            ((uint32_t *)b_ala.contents)[k] = 1u;
+            ((uint32_t *)b_alc.contents)[k] = 1u;
+        }
+
+        bm_fracture_info ia, ic;
+        memset(&ia, 0, sizeof ia);
+        memset(&ic, 0, sizeof ic);
+        bm_status s1 = bm_gpu_fracture_peridyn_f32(
+            ctx_auto, fbuf(b_xr, 0), fbuf(b_ua, 0), fbuf(b_va, 0),
+            null_fbuf(), fbuf(b_rp, 0), fbuf(b_ci, 0), fbuf(b_ala, 0),
+            fbuf(b_fa, 0), fbuf(b_da, 0), &prm, &ia);
+        bm_status s2 = bm_gpu_fracture_peridyn_f32(
+            ctx_cpu, fbuf(b_xr, 0), fbuf(b_uc, 0), fbuf(b_vc, 0),
+            null_fbuf(), fbuf(b_rp, 0), fbuf(b_ci, 0), fbuf(b_alc, 0),
+            fbuf(b_fc, 0), fbuf(b_dc, 0), &prm, &ic);
+        snprintf(msg, sizeof msg, "pd route AUTO status %d", (int)s1);
+        CHECK(s1 == BM_OK, msg);
+        snprintf(msg, sizeof msg, "pd route CPU status %d", (int)s2);
+        CHECK(s2 == BM_OK, msg);
+        if (s1 != BM_OK || s2 != BM_OK) continue;
+
+        if (big) {
+            CHECK(ia.gpu_ns > 0.0, "pd route big: AUTO ran no command buffer");
+            CHECK(ia.gpu_items == n, "pd route big: AUTO did not run every particle");
+        } else {
+            CHECK(ia.gpu_ns == 0.0,
+                  "pd route small: AUTO ran a command buffer at n=216 steps=4");
+            CHECK(ia.gpu_items == 0u, "pd route small: AUTO gpu_items nonzero");
+            CHECK(ia.cpu_items == n, "pd route small: AUTO cpu_items != n");
+            CHECK(memcmp(b_fa.contents, b_fc.contents, (size_t)n * 16u) == 0,
+                  "pd route small: AUTO force != CPU arm");
+            CHECK(memcmp(b_da.contents, b_dc.contents, (size_t)n * 4u) == 0,
+                  "pd route small: AUTO damage != CPU arm");
+            CHECK(memcmp(b_ua.contents, b_uc.contents, (size_t)n * 16u) == 0,
+                  "pd route small: AUTO displacement != CPU arm");
+            CHECK(memcmp(b_ala.contents, b_alc.contents, (size_t)nb * 4u) == 0,
+                  "pd route small: AUTO bond_alive != CPU arm");
+        }
+    }
+    bm_gpu_fracture_free(ctx_auto);
+    bm_gpu_fracture_free(ctx_cpu);
+    bm_gpu_fracture_free(ctx_gpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1922,6 +2047,7 @@ int main(int argc, char **argv)
             CHECK(dev != nil && q != nil, "Metal device and queue available");
             if (dev != nil && q != nil) {
                 test_hw_parity_all_pillars(dev, q);
+                test_hw_peridyn_auto_route(dev, q);
                 test_hw_tsan(dev, q);
                 test_hw_audit_hardening(dev, q);
             }

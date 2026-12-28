@@ -16,6 +16,18 @@
 
 #define FRACTURE_HIDDEN __attribute__((visibility("hidden")))
 
+// AUTO's crossover for peridynamics, on the bond count: a particle costs its
+// bond list, and every step costs the list once more on both engines. At 2048
+// bonds the CPU arm runs at 19 us per call plus 16.9 us per step against the
+// GPU's 434 us per call plus 18.9 us per step, so no step count in the allowed
+// range [1, 256] moves that row to the GPU; from 8192 bonds up the winner
+// flips between load 4 (CPU by 1.5x) and load 9 (GPU by 1.3x), so those rows
+// keep the route they had. Above that, HETERO against the GPU on the
+// force-only path: 0.95x at 32768 bonds, 0.97x at 65536, 0.56x at 131072 and
+// 0.70x at 262144, so the HETERO arm stays where it was, on n_particles.
+#define FRACTURE_PD_CPU_MAX_BONDS 8192ull
+#define FRACTURE_PD_HETERO_MIN_PARTICLES 8192u
+
 // Hidden CPU helpers from src/cpu_fracture.c
 FRACTURE_HIDDEN uint32_t bm_fracture_pcores(void);
 FRACTURE_HIDDEN int bm_fracture_build_love_khat(
@@ -4735,10 +4747,25 @@ bm_status bm_gpu_fracture_peridyn_f32(
     }
     uint32_t n = params->n_particles;
     if (eff == BM_FRACTURE_AUTO) {
-        if (any_priv || params->n_steps > 0u) eff = BM_FRACTURE_GPU;
-        else if (n >= 8192u) eff = BM_FRACTURE_HETERO;
-        else if (n >= 1024u) eff = BM_FRACTURE_GPU;
-        else eff = BM_FRACTURE_CPU;
+        // Keyed on the bond count, not the particle count: a particle costs its
+        // bond list. A small particle list with no steps keeps the CPU arm it
+        // already had, whatever its bond count, because a 512-particle lattice
+        // row with 12440 bonds is still 4x cheaper on the CPU. A split run is
+        // only worth it on the force-only path, where it beats the GPU above
+        // 131072 bonds, so HETERO keeps the gate it had.
+        const int few_bonds =
+            (uint64_t)params->n_bonds < FRACTURE_PD_CPU_MAX_BONDS;
+        const int tiny_force_only = params->n_steps == 0u && n < 1024u;
+        const int split_worth_it =
+            !any_priv && params->n_steps == 0u &&
+            n >= FRACTURE_PD_HETERO_MIN_PARTICLES;
+        if (!any_priv && (few_bonds || tiny_force_only)) {
+            eff = BM_FRACTURE_CPU;
+        } else if (split_worth_it) {
+            eff = BM_FRACTURE_HETERO;
+        } else {
+            eff = BM_FRACTURE_GPU;
+        }
     }
 
     const float *p_xr = any_priv ? NULL : (const float *)((const uint8_t *)((__bridge id<MTLBuffer>)x_ref_in.buf).contents + x_ref_in.off);
