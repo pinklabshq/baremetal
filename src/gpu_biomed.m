@@ -57,6 +57,9 @@ BM_BIO_HIDDEN bm_status bm_biomed_cpu_muscle_range(
 #define BIO_ST_MEMORY 4u
 #define BIO_PI 3.14159265358979323846264338327950288
 
+#define BIO_CARDIAC_AUTO_CPU_MAX_WORK 2560ull
+#define BIO_BIOHEAT_AUTO_CPU_MAX_WORK 2560ull
+#define BIO_BIOHEAT_AUTO_CPU_MAX_CELLS 256ull
 #define BIO_HETERO_CAL_CALLS 5u
 #define BIO_HETERO_WINDOW 64u
 #define BIO_HETERO_ALONE_TICK 32u
@@ -3980,7 +3983,23 @@ bm_status bm_gpu_biomed_cardiac_f32(
         return BM_ERR_ARG;
     }
     bm_biomed_mode eff = ctx->mode;
-    if (eff == BM_BIOMED_AUTO || eff == BM_BIOMED_HETERO) eff = BM_BIOMED_GPU;
+    if (eff == BM_BIOMED_AUTO) {
+        // A small tissue patch for a few steps is CPU work: 6 us of arithmetic
+        // against a 150-200 us per-call GPU floor. Steps cost the same in both
+        // engines, so the cut counts them. It stops at 2560 because the CPU
+        // arm sizes its own thread count from ny*nz/8 and everything above
+        // that wakes the pool, which collapses 27-76x when the machine is
+        // saturated (32x32x1 for 20 steps: 48 us at load 10, 3659 us at load
+        // 13.6), while 8x8x1 and 16x16x1 stay on one and two threads and hold.
+        const uint64_t work = (uint64_t)params->nx * (uint64_t)params->ny *
+                              (uint64_t)params->nz *
+                              (uint64_t)params->n_steps;
+        eff = (any_priv || work > BIO_CARDIAC_AUTO_CPU_MAX_WORK)
+                  ? BM_BIOMED_GPU
+                  : BM_BIOMED_CPU;
+    } else if (eff == BM_BIOMED_HETERO) {
+        eff = BM_BIOMED_GPU;
+    }
     if (eff == BM_BIOMED_CPU) {
         return bm_cpu_biomed_cardiac_f32(
             shared_f32_ro(v_in), shared_f32_ro(w_in), shared_f32_ro(fibers_in),
@@ -5928,7 +5947,24 @@ bm_status bm_gpu_biomed_bioheat_f32(
         return BM_ERR_ARG;
     }
     bm_biomed_mode eff = ctx->mode;
-    if (eff == BM_BIOMED_AUTO || eff == BM_BIOMED_HETERO) eff = BM_BIOMED_GPU;
+    if (eff == BM_BIOMED_AUTO) {
+        // The voxel count bounds this arm as well as the step count: at 2048
+        // voxels for 10 steps the GPU is 1.14x faster, while at 1152 voxels
+        // for 20 steps the CPU is 3.6x faster, so the step product alone does
+        // not separate them. It stops at 8x8x4 because that is the largest
+        // patch the CPU arm still holds under saturation (29 us at load 10,
+        // 98 us at load 13.6, against 218 for the GPU): 12x12x4 falls to a
+        // tie there and 16x16x4 loses.
+        const uint64_t cells = (uint64_t)params->nx * (uint64_t)params->ny *
+                               (uint64_t)params->nz;
+        const uint64_t work = cells * (uint64_t)params->n_steps;
+        eff = (any_priv || cells > BIO_BIOHEAT_AUTO_CPU_MAX_CELLS ||
+               work > BIO_BIOHEAT_AUTO_CPU_MAX_WORK)
+                  ? BM_BIOMED_GPU
+                  : BM_BIOMED_CPU;
+    } else if (eff == BM_BIOMED_HETERO) {
+        eff = BM_BIOMED_GPU;
+    }
     if (eff == BM_BIOMED_CPU) {
         return bm_cpu_biomed_bioheat_f32(
             shared_f32_ro(temp_in), shared_f32_ro(k_in),

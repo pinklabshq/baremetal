@@ -2286,6 +2286,167 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_biomed_free(cg);
 }
 
+static bm_biomed_buf make_buf(void *b)
+{
+    bm_biomed_buf r = {b, 0u};
+    return r;
+}
+#define MB(x) make_buf((__bridge void *)(x))
+
+// AUTO routes by size: a small patch for a few steps is CPU work, a large run
+// is GPU work, and private storage always belongs to the GPU.
+static void test_hw_auto_routing(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_biomed *cg = NULL, *ca = NULL, *cc = NULL;
+    const bm_biomed_buf nullb = {NULL, 0u};
+    char msg[256] = "";
+    CHECK(bm_gpu_biomed_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_BIOMED_GPU, &cg, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_biomed_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_BIOMED_AUTO, &ca, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_biomed_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_BIOMED_CPU, &cc, msg, sizeof msg) == BM_OK);
+    if (cg == NULL || ca == NULL || cc == NULL) {
+        fprintf(stderr, "Metal init failed: %s\n", msg);
+        return;
+    }
+
+    // Cardiac: 8x8x1 for 10 steps is CPU work, 128x128x1 for 100 is GPU work.
+    {
+        // 2560 work is the bound: 16x16x1 for 10 steps sits on it and stays
+        // on the CPU, 32x32x1 is over it and goes back to the GPU.
+        const uint32_t grids[4][4] = {{8u, 8u, 1u, 10u},
+                                      {16u, 16u, 1u, 10u},
+                                      {32u, 32u, 1u, 10u},
+                                      {128u, 128u, 1u, 100u}};
+        for (int s = 0; s < 4; s++) {
+            bm_biomed_cardiac_params p = bm_biomed_cardiac_params_default(
+                grids[s][0], grids[s][1], grids[s][2], grids[s][3], 0.01f,
+                0.01f);
+            const uint32_t nx = p.nx, ny = p.ny, nz = p.nz;
+            const uint32_t work = nx * ny * nz * p.n_steps;
+            const size_t N = (size_t)nx * ny * nz;
+            id<MTLBuffer> bv = mk_sh(dev, N * 4u), bw = mk_sh(dev, N * 4u);
+            id<MTLBuffer> vo_c = mk_sh(dev, N * 4u), wo_c = mk_sh(dev, N * 4u);
+            id<MTLBuffer> at_c = mk_sh(dev, N * 4u), ap_c = mk_sh(dev, N * 4u);
+            id<MTLBuffer> vo_a = mk_sh(dev, N * 4u), wo_a = mk_sh(dev, N * 4u);
+            id<MTLBuffer> at_a = mk_sh(dev, N * 4u), ap_a = mk_sh(dev, N * 4u);
+            memset(bv.contents, 0, N * 4u);
+            memset(bw.contents, 0, N * 4u);
+            memset(vo_a.contents, 0, N * 4u);
+            memset(wo_a.contents, 0, N * 4u);
+            bm_biomed_buf bbv = MB(bv);
+            bm_biomed_buf bbw = MB(bw);
+            bm_biomed_info ic, ia;
+            memset(&ic, 0, sizeof ic);
+            memset(&ia, 0, sizeof ia);
+            CHECK(bm_gpu_biomed_cardiac_f32(
+                      cc, bbv, bbw, nullb, nullb, MB(vo_c),
+                      MB(wo_c), MB(at_c),
+                      MB(ap_c), &p, &ic) == BM_OK);
+            CHECK(bm_gpu_biomed_cardiac_f32(
+                      ca, bbv, bbw, nullb, nullb, MB(vo_a),
+                      MB(wo_a), MB(at_a),
+                      MB(ap_a), &p, &ia) == BM_OK);
+            if (nz == 1u && work <= 2560u) {
+                CHECK(ia.gpu_ns == 0.0);
+                CHECK(memcmp(vo_c.contents, vo_a.contents, N * 4u) == 0);
+                CHECK(memcmp(wo_c.contents, wo_a.contents, N * 4u) == 0);
+                CHECK(memcmp(ap_c.contents, ap_a.contents, N * 4u) == 0);
+            } else {
+                CHECK(ia.gpu_ns > 0.0);
+            }
+        }
+    }
+
+    // Bioheat: 8x8x4 for 10 steps is CPU work, 64x64x8 for 50 is GPU work.
+    {
+        // 256 voxels for 10 steps is the bound: 12x12x4 is over it and goes
+        // back to the GPU, 64x64x8 stays there.
+        const uint32_t grids[3][4] = {{8u, 8u, 4u, 10u},
+                                      {12u, 12u, 4u, 10u},
+                                      {64u, 64u, 8u, 50u}};
+        for (int s = 0; s < 3; s++) {
+            bm_biomed_bioheat_params p = bm_biomed_bioheat_params_default(
+                grids[s][0], grids[s][1], grids[s][2], grids[s][3], 1e-3f,
+                0.01f);
+            const size_t N = (size_t)p.nx * p.ny * p.nz;
+            id<MTLBuffer> bt = mk_sh(dev, N * 4u), bk = mk_sh(dev, N * 4u);
+            id<MTLBuffer> bo = mk_sh(dev, N * 4u), bq = mk_sh(dev, N * 4u);
+            id<MTLBuffer> to_c = mk_sh(dev, N * 4u), dr_c = mk_sh(dev, N * 4u);
+            id<MTLBuffer> ce_c = mk_sh(dev, N * 4u);
+            id<MTLBuffer> to_a = mk_sh(dev, N * 4u), dr_a = mk_sh(dev, N * 4u);
+            id<MTLBuffer> ce_a = mk_sh(dev, N * 4u);
+            for (size_t i = 0; i < N; i++) {
+                ((float *)bt.contents)[i] = 37.0f;
+                ((float *)bk.contents)[i] = 0.5f;
+                ((float *)bo.contents)[i] = 0.005f;
+                ((float *)bq.contents)[i] = (i == N / 2u) ? 1e5f : 0.0f;
+            }
+            memset(to_a.contents, 0, N * 4u);
+            memset(dr_a.contents, 0, N * 4u);
+            memset(ce_a.contents, 0, N * 4u);
+            bm_biomed_buf bbt = MB(bt);
+            bm_biomed_buf bbk = MB(bk);
+            bm_biomed_buf bbo = MB(bo);
+            bm_biomed_buf bbq = MB(bq);
+            bm_biomed_buf nul = {NULL, 0u};
+            bm_biomed_info ic, ia;
+            memset(&ic, 0, sizeof ic);
+            memset(&ia, 0, sizeof ia);
+            CHECK(bm_gpu_biomed_bioheat_f32(
+                      cc, bbt, bbk, bbo, bbq, nul,
+                      MB(to_c), MB(dr_c),
+                      MB(ce_c), &p, &ic) == BM_OK);
+            CHECK(bm_gpu_biomed_bioheat_f32(
+                      ca, bbt, bbk, bbo, bbq, nul,
+                      MB(to_a), MB(dr_a),
+                      MB(ce_a), &p, &ia) == BM_OK);
+            if (p.nx == 8u && p.ny == 8u) {
+                CHECK(ia.gpu_ns == 0.0);
+                CHECK(memcmp(to_c.contents, to_a.contents, N * 4u) == 0);
+                CHECK(memcmp(dr_c.contents, dr_a.contents, N * 4u) == 0);
+            } else {
+                CHECK(ia.gpu_ns > 0.0);
+            }
+        }
+    }
+
+    // Private storage keeps going to the GPU even at the small size.
+    {
+        bm_biomed_cardiac_params p =
+            bm_biomed_cardiac_params_default(8u, 8u, 1u, 10u, 0.01f, 0.01f);
+        const size_t N = 8u * 8u;
+        id<MTLBuffer> bv = mk_sh(dev, N * 4u), bw = mk_sh(dev, N * 4u);
+        id<MTLBuffer> vo = mk_sh(dev, N * 4u), wo = mk_sh(dev, N * 4u);
+        id<MTLBuffer> at = mk_sh(dev, N * 4u);
+        id<MTLBuffer> ap =
+            [dev newBufferWithLength:N * 4u
+                             options:MTLResourceStorageModePrivate];
+        memset(bv.contents, 0, N * 4u);
+        memset(bw.contents, 0, N * 4u);
+        bm_biomed_info ia;
+        memset(&ia, 0, sizeof ia);
+        CHECK(bm_gpu_biomed_cardiac_f32(
+                  ca, MB(bv), MB(bw),
+                  nullb, nullb,
+                  MB(vo), MB(wo),
+                  MB(at), MB(ap), &p,
+                  &ia) == BM_OK);
+        CHECK(ia.gpu_ns > 0.0);
+        CHECK(bm_gpu_biomed_cardiac_f32(
+                  cc, MB(bv), MB(bw),
+                  nullb, nullb,
+                  MB(vo), MB(wo),
+                  MB(at), MB(ap), &p,
+                  NULL) == BM_ERR_ARG);
+    }
+
+    bm_gpu_biomed_free(cg);
+    bm_gpu_biomed_free(ca);
+    bm_gpu_biomed_free(cc);
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2313,6 +2474,7 @@ int main(int argc, char **argv)
                 test_hw_private_and_errors(dev, q);
                 test_hw_single_cb_encode(dev, q);
                 test_hw_hetero_splits(dev, q);
+                test_hw_auto_routing(dev, q);
                 test_hw_tsan_stress(dev, q);
                 test_hw_audit_hardening(dev, q);
             }
