@@ -2287,6 +2287,235 @@ static void test_hw_4caller_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_sph_free(eng);
 }
 
+// ---------------------------------------------------------------------------
+// AUTO routing (hw)
+// ---------------------------------------------------------------------------
+
+// AUTO must place each call on the engine that wins it and must produce that
+// engine's own output byte for byte. info.gpu_ns is 0.0 exactly when no command
+// buffer ran, so it is the route assertion; no wall-clock timing is asserted.
+// Every operation behind the shared resolve_mode() has rows on both sides of its
+// own threshold.
+enum { AA_GRID, AA_DENSITY, AA_FORCES, AA_QUERY, AA_WCSPH, AA_DFSPH };
+
+static void test_hw_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_sph *c_auto = NULL, *c_gpu = NULL, *c_cpu = NULL;
+    CHECK(bm_gpu_sph_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_SPH_AUTO, &c_auto, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_sph_create((__bridge void *)dev, (__bridge void *)q, BM_SPH_GPU,
+                            &c_gpu, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_sph_create((__bridge void *)dev, (__bridge void *)q, BM_SPH_CPU,
+                            &c_cpu, NULL, 0u) == BM_OK);
+    if (!c_auto || !c_gpu || !c_cpu) return;
+
+    const float h = 0.1f, rho0 = 1000.0f, dx = 0.05f;
+    const float mass = rho0 * dx * dx * dx;
+    bm_sph_grid_desc g = {0.0f, 0.0f, 0.0f, h, 40u, 40u, 40u};
+    const uint32_t ncells = g.nx * g.ny * g.nz;
+
+    static const struct {
+        int op;
+        uint32_t n, extra;
+        int gpu;
+    } rows[] = {
+        {AA_GRID, 16384u, 0u, 0},   {AA_GRID, 20000u, 0u, 1},
+        {AA_DENSITY, 4096u, 0u, 1}, {AA_DENSITY, 3000u, 0u, 0},
+        {AA_FORCES, 4096u, 0u, 1},  {AA_FORCES, 3000u, 0u, 0},
+        {AA_QUERY, 1000u, 4u, 0},   {AA_QUERY, 1024u, 4u, 1},
+        {AA_WCSPH, 4000u, 4u, 0},   {AA_WCSPH, 4096u, 4u, 1},
+        {AA_DFSPH, 512u, 5u, 0},    {AA_DFSPH, 1024u, 5u, 1},
+    };
+    for (size_t r = 0; r < sizeof rows / sizeof rows[0]; r++) {
+        const uint32_t n = rows[r].n, K = rows[r].extra ? rows[r].extra : 1u;
+        const size_t pb = (size_t)n * 16u, sb = (size_t)n * 4u;
+        id<MTLBuffer> b_pm = alloc_sh(dev, pb), b_vel = alloc_sh(dev, pb);
+        id<MTLBuffer> b_ps = alloc_sh(dev, pb), b_vs = alloc_sh(dev, pb);
+        id<MTLBuffer> b_cr = alloc_sh(dev, (size_t)ncells * 8u);
+        id<MTLBuffer> b_rho = alloc_sh(dev, sb), b_pres = alloc_sh(dev, sb);
+        id<MTLBuffer> b_acc = alloc_sh(dev, pb);
+        id<MTLBuffer> b_ai = alloc_sh(dev, (size_t)n * K * 4u);
+        id<MTLBuffer> b_ao = alloc_sh(dev, (size_t)n * K * 4u);
+        id<MTLBuffer> b_ao2 = alloc_sh(dev, (size_t)n * K * 4u);
+        id<MTLBuffer> b_nc = alloc_sh(dev, sb), b_oid = alloc_sh(dev, sb);
+        id<MTLBuffer> b_po = alloc_sh(dev, pb), b_vo = alloc_sh(dev, pb);
+        id<MTLBuffer> b_p2 = alloc_sh(dev, pb), b_v2 = alloc_sh(dev, pb);
+        id<MTLBuffer> b_r2 = alloc_sh(dev, sb), b_oid2 = alloc_sh(dev, sb);
+        id<MTLBuffer> b_a2 = alloc_sh(dev, pb);
+
+        float *pin = (float *)b_pm.contents;
+        float *vin = (float *)b_vel.contents;
+        uint64_t seed = 0x0A0700ull + n;
+        const uint32_t sites = (uint32_t)ceil(cbrt((double)n));
+        for (uint32_t i = 0u; i < n; i++) {
+            pin[4u * i + 0u] = dx * (float)(i % sites);
+            pin[4u * i + 1u] = dx * (float)((i / sites) % sites);
+            pin[4u * i + 2u] = dx * (float)((i / (sites * sites)) % sites);
+            pin[4u * i + 3u] = mass;
+            vin[4u * i + 0u] = 0.2f * (float)rng_sym(&seed);
+            vin[4u * i + 1u] = 0.2f * (float)rng_sym(&seed);
+            vin[4u * i + 2u] = 0.2f * (float)rng_sym(&seed);
+            vin[4u * i + 3u] = 0.0f;
+        }
+        for (uint32_t i = 0u; i < n * K; i++)
+            ((float *)b_ai.contents)[i] = 0.01f * (float)(i % 7u);
+
+        // Sorted input and cell ranges from the reference CPU engine.
+        bm_sph_build_grid_params bp = {n, g, 0u, 0u};
+        CHECK(bm_cpu_sph_build_grid_f32(pin, vin, NULL, (float *)b_ps.contents,
+                                        (float *)b_vs.contents,
+                                        (uint32_t *)b_oid.contents,
+                                        (uint32_t *)b_cr.contents, &bp,
+                                        NULL) == BM_OK);
+        bm_sph_density_params dp = {n,  g,  BM_SPH_KERNEL_WENDLAND_C2, h,
+                                    rho0, 30.0f, 7.0f, 0u, 0u};
+        CHECK(bm_cpu_sph_density_pressure_f32(
+                  (const float *)b_ps.contents, (const uint32_t *)b_cr.contents,
+                  (float *)b_rho.contents, (float *)b_pres.contents, &dp,
+                  NULL) == BM_OK);
+        bm_sph_forces_params fp = {n,   g,     BM_SPH_KERNEL_WENDLAND_C2, h,
+                                   rho0, 30.0f, 0.01f, 0.05f, 0.0f,
+                                   0.0f, -9.81f, 0.0f, 0u,   0u};
+        bm_sph_query_params qp = {n,    K,    g,   BM_SPH_KERNEL_WENDLAND_C2,
+                                  BM_SPH_QUERY_XSPH, h, 0.1f, 0u, 0u};
+        bm_sph_bounds bnd;
+        memset(&bnd, 0, sizeof bnd);
+        bnd.min_x = bnd.min_y = bnd.min_z = -1.0f;
+        bnd.max_x = bnd.max_y = bnd.max_z = 100.0f;
+        bnd.restitution = 0.5f;
+        bm_sph_wcsph_params wp;
+        memset(&wp, 0, sizeof wp);
+        wp.n = n; wp.n_substeps = K; wp.grid = g; wp.bounds = bnd;
+        wp.kernel = BM_SPH_KERNEL_WENDLAND_C2; wp.h = h; wp.dt = 1e-3f;
+        wp.rest_density = rho0; wp.sound_speed = 30.0f; wp.gamma = 7.0f;
+        wp.viscosity = 0.01f; wp.alpha_visc = 0.05f; wp.gy = -9.81f;
+        bm_sph_dfsph_params f2;
+        memset(&f2, 0, sizeof f2);
+        f2.n = n; f2.n_substeps = K; f2.grid = g; f2.bounds = bnd;
+        f2.kernel = BM_SPH_KERNEL_WENDLAND_C2; f2.h = h; f2.dt = 1e-3f;
+        f2.rest_density = rho0; f2.viscosity = 0.01f; f2.gy = -9.81f;
+        f2.omega = 0.5f; f2.eta_density = 1e-3f; f2.eta_div = 1e-3f;
+        f2.max_dens_iters = 8u; f2.max_div_iters = 4u;
+
+        bm_sph_info info;
+        memset(&info, 0, sizeof info);
+        bm_status st = BM_OK;
+        const char *label = "grid";
+        switch (rows[r].op) {
+        case AA_GRID:
+            st = bm_gpu_sph_build_grid_f32(
+                c_auto, (__bridge void *)b_pm, (__bridge void *)b_vel, NULL,
+                (__bridge void *)b_ps, (__bridge void *)b_vs,
+                (__bridge void *)b_oid, (__bridge void *)b_cr, &bp, &info);
+            CHECK(bm_gpu_sph_build_grid_f32(
+                      rows[r].gpu ? c_gpu : c_cpu, (__bridge void *)b_pm,
+                      (__bridge void *)b_vel, NULL, (__bridge void *)b_p2,
+                      (__bridge void *)b_v2, (__bridge void *)b_oid2,
+                      (__bridge void *)b_cr, &bp, NULL) == BM_OK);
+            break;
+        case AA_DENSITY:
+            label = "density";
+            st = bm_gpu_sph_density_pressure_f32(
+                c_auto, (__bridge void *)b_ps, (__bridge void *)b_cr,
+                (__bridge void *)b_rho, (__bridge void *)b_pres, &dp, &info);
+            CHECK(bm_gpu_sph_density_pressure_f32(
+                      rows[r].gpu ? c_gpu : c_cpu, (__bridge void *)b_ps,
+                      (__bridge void *)b_cr, (__bridge void *)b_r2,
+                      (__bridge void *)b_a2, &dp, NULL) == BM_OK);
+            break;
+        case AA_FORCES:
+            label = "forces";
+            st = bm_gpu_sph_forces_f32(
+                c_auto, (__bridge void *)b_ps, (__bridge void *)b_vel,
+                (__bridge void *)b_rho, (__bridge void *)b_pres,
+                (__bridge void *)b_cr, (__bridge void *)b_acc, &fp, &info);
+            CHECK(bm_gpu_sph_forces_f32(
+                      rows[r].gpu ? c_gpu : c_cpu, (__bridge void *)b_ps,
+                      (__bridge void *)b_vel, (__bridge void *)b_rho,
+                      (__bridge void *)b_pres, (__bridge void *)b_cr,
+                      (__bridge void *)b_a2, &fp, NULL) == BM_OK);
+            break;
+        case AA_QUERY:
+            label = "query";
+            st = bm_gpu_sph_neighbor_query_f32(
+                c_auto, (__bridge void *)b_ps, (__bridge void *)b_rho,
+                (__bridge void *)b_ai, (__bridge void *)b_cr,
+                (__bridge void *)b_ao, (__bridge void *)b_nc, &qp, &info);
+            CHECK(bm_gpu_sph_neighbor_query_f32(
+                      rows[r].gpu ? c_gpu : c_cpu, (__bridge void *)b_ps,
+                      (__bridge void *)b_rho, (__bridge void *)b_ai,
+                      (__bridge void *)b_cr, (__bridge void *)b_ao2, NULL, &qp,
+                      NULL) == BM_OK);
+            break;
+        case AA_WCSPH:
+            label = "wcsph";
+            st = bm_gpu_sph_wcsph_step_f32(
+                c_auto, (__bridge void *)b_pm, (__bridge void *)b_vel,
+                (__bridge void *)b_po, (__bridge void *)b_vo,
+                (__bridge void *)b_rho, (__bridge void *)b_oid, &wp, &info);
+            CHECK(bm_gpu_sph_wcsph_step_f32(
+                      rows[r].gpu ? c_gpu : c_cpu, (__bridge void *)b_pm,
+                      (__bridge void *)b_vel, (__bridge void *)b_p2,
+                      (__bridge void *)b_v2, (__bridge void *)b_r2,
+                      (__bridge void *)b_oid2, &wp, NULL) == BM_OK);
+            break;
+        default:
+            label = "dfsph";
+            st = bm_gpu_sph_dfsph_step_f32(
+                c_auto, (__bridge void *)b_pm, (__bridge void *)b_vel,
+                (__bridge void *)b_po, (__bridge void *)b_vo,
+                (__bridge void *)b_rho, (__bridge void *)b_oid, &f2, &info);
+            CHECK(bm_gpu_sph_dfsph_step_f32(
+                      rows[r].gpu ? c_gpu : c_cpu, (__bridge void *)b_pm,
+                      (__bridge void *)b_vel, (__bridge void *)b_p2,
+                      (__bridge void *)b_v2, (__bridge void *)b_r2,
+                      (__bridge void *)b_oid2, &f2, NULL) == BM_OK);
+            break;
+        }
+        CHECK(st == BM_OK);
+        if ((info.gpu_ns > 0.0) != (rows[r].gpu != 0)) {
+            fprintf(stderr, "auto %s n %u K %u routed %s (gpu_ns %.0f)\n",
+                    label, n, rows[r].extra, info.gpu_ns > 0.0 ? "GPU" : "CPU",
+                    info.gpu_ns);
+        }
+        CHECK((info.gpu_ns > 0.0) == (rows[r].gpu != 0));
+
+        // AUTO vs the engine it routed to, byte for byte.
+        size_t cmp_bytes = sb;
+        const void *a = b_rho.contents, *e = b_r2.contents;
+        if (rows[r].op == AA_GRID) {
+            a = b_ps.contents;
+            e = b_p2.contents;
+            cmp_bytes = pb;
+        } else if (rows[r].op == AA_FORCES) {
+            a = b_acc.contents;
+            e = b_a2.contents;
+            cmp_bytes = pb;
+        } else if (rows[r].op == AA_QUERY) {
+            a = b_ao.contents;
+            e = b_ao2.contents;
+            cmp_bytes = (size_t)n * K * 4u;
+        } else if (rows[r].op == AA_WCSPH || rows[r].op == AA_DFSPH) {
+            a = b_po.contents;
+            e = b_p2.contents;
+            cmp_bytes = pb;
+        }
+        for (size_t k = 0u; k < cmp_bytes; k++) {
+            if (((const unsigned char *)a)[k] != ((const unsigned char *)e)[k]) {
+                fprintf(stderr,
+                        "auto %s n %u K %u output is not the routed engine's "
+                        "(first byte %zu)\n",
+                        label, n, rows[r].extra, k);
+                CHECK(0);
+                break;
+            }
+        }
+    }
+    bm_gpu_sph_free(c_auto);
+    bm_gpu_sph_free(c_gpu);
+    bm_gpu_sph_free(c_cpu);
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2311,6 +2540,7 @@ int main(int argc, char **argv)
                 test_hw_hetero_splits_and_66_recal(dev, q);
                 test_hw_single_cb_encode_off4_canaries(dev, q);
                 test_hw_4caller_tsan(dev, q);
+                test_hw_auto_route(dev, q);
             }
         }
     }
