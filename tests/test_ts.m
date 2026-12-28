@@ -1026,6 +1026,55 @@ static void test_hw_all_modes_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         free(rcp); free(rnc); free(rco);
     }
 
+    // 2b. PELT AUTO routing. The GPU arm is dense B*N^2 and the CPU arm is pruned B*N, so AUTO keeps the
+    // CPU only where one threadgroup per series leaves the device idle - a small batch with long series -
+    // and every other row keeps the route the previous cut gave it. Each row asserts the route through
+    // gpu_ns/gpu_items (no command buffer on the CPU arm) and the bytes against the engine that route names.
+    {
+        const uint32_t rows_b[6] = {16u, 24u, 32u, 256u, 2000u, 16u};
+        const uint32_t rows_n[6] = {4096u, 3072u, 4096u, 1024u, 32u, 4096u};
+        const float rows_pen[6] = {8.0f, 8.0f, 8.0f, 10000.0f, 8.0f, 1.0e5f};
+        const int rows_gpu[6] = {0, 0, 1, 1, 0, 1};
+        uint64_t pelt_rng = 0x5169E005ull;
+        for (int r = 0; r < 6; r++) {
+            const uint32_t B = rows_b[r], N = rows_n[r], MC = 64u;
+            const int want_gpu = rows_gpu[r];
+            id<MTLBuffer> y_b = mk_sh(dev, (size_t)B * N * 4u);
+            id<MTLBuffer> cp_a = mk_sh(dev, (size_t)B * MC * 4u);
+            id<MTLBuffer> cp_r = mk_sh(dev, (size_t)B * MC * 4u);
+            id<MTLBuffer> nc_a = mk_sh(dev, (size_t)B * 4u);
+            id<MTLBuffer> nc_r = mk_sh(dev, (size_t)B * 4u);
+            id<MTLBuffer> co_a = mk_sh(dev, (size_t)B * 4u);
+            id<MTLBuffer> co_r = mk_sh(dev, (size_t)B * 4u);
+            float *yp = (float *)y_b.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                uint32_t c1 = N / 4u + (b % 7u), c2 = N / 2u + (b % 11u);
+                for (uint32_t i = 0u; i < N; i++) {
+                    float lvl = (i < c1) ? 1.0f : ((i < c2) ? 5.0f : -1.0f);
+                    yp[(size_t)b * N + i] = lvl + (float)((u01(&pelt_rng) - 0.5) * 0.2);
+                }
+            }
+            bm_ts_pelt_params pp = {B, N, BM_TS_PELT_L2, 1u, MC, rows_pen[r], 1e-6f, 0u, 0u};
+            bm_ts_info ia, ir;
+            memset(&ia, 0, sizeof ia);
+            memset(&ir, 0, sizeof ir);
+            CHECK(bm_gpu_ts_pelt_f32(ctxs[3], tb(y_b, 0), tb(cp_a, 0), tb(nc_a, 0),
+                                     tb(co_a, 0), &pp, &ia) == BM_OK);
+            if (want_gpu) {
+                CHECK(ia.gpu_ns > 0.0 && ia.gpu_items == B);
+                CHECK(bm_gpu_ts_pelt_f32(ctxs[1], tb(y_b, 0), tb(cp_r, 0), tb(nc_r, 0),
+                                         tb(co_r, 0), &pp, &ir) == BM_OK);
+            } else {
+                CHECK(ia.gpu_ns == 0.0);
+                CHECK(ia.gpu_items == 0u && ia.cpu_items == B);
+                CHECK(bm_gpu_ts_pelt_f32(ctxs[0], tb(y_b, 0), tb(cp_r, 0), tb(nc_r, 0),
+                                         tb(co_r, 0), &pp, &ir) == BM_OK);
+            }
+            CHECK(memcmp(nc_a.contents, nc_r.contents, (size_t)B * 4u) == 0);
+            CHECK(memcmp(cp_a.contents, cp_r.contents, (size_t)B * MC * 4u) == 0);
+        }
+    }
+
     // 3. Lomb-Scargle (Direct & FFT, generalized & standard, peak & Baluev FAP)
     {
         const uint32_t B = 64u, N = 128u, F = 192u;
