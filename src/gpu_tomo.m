@@ -59,6 +59,9 @@ bm_cpu_tomo_tv_denoise_f32_batch_range(const bm_tomo_tv_desc *desc,
 
 #define TOMO_PI 3.14159265358979323846264338327950288
 #define TOMO_GPU_SPIN_TIMEOUT_NS 60000000000ull
+#define TOMO_FBP2D_AUTO_CPU_MAX_WORK 131072ull
+#define TOMO_RADON2D_AUTO_CPU_MAX_WORK 32768ull
+#define TOMO_TV_AUTO_CPU_MAX_WORK 163840ull
 #define TOMO_HETERO_CAL_CALLS 4u
 #define TOMO_HETERO_RATE_WEIGHT 0.5
 #define TOMO_HETERO_SNAP_RATIO 1.35
@@ -2486,7 +2489,24 @@ bm_status bm_gpu_tomo_radon2d_f32(bm_gpu_tomo *eng,
         pthread_mutex_lock(&eng->lock);
         bm_tomo_mode eff = eng->mode;
         if (eff == BM_TOMO_AUTO) {
-            eff = BM_TOMO_GPU;
+            // A small 2D Radon is CPU work, and it runs on one thread: the
+            // pool collapses 17-26x when the machine is saturated (a 64x64/32
+            // call goes 42 -> 738 us at load 13) while one thread stays flat,
+            // so the cut is where one thread still beats the GPU: 53 us
+            // against 232 at 40x40/12, 158 against 120 at 64x64/16, which
+            // leaves the crossing just above 32768.
+            const uint64_t work = (uint64_t)desc->batch *
+                                  (uint64_t)desc->height *
+                                  (uint64_t)desc->width *
+                                  (uint64_t)desc->n_angles;
+            if (any_priv || work > TOMO_RADON2D_AUTO_CPU_MAX_WORK) {
+                eff = BM_TOMO_GPU;
+            } else {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_radon2d_f32(
+                    desc, (const float *)img_b.contents,
+                    (const float *)th_b.contents, (float *)sino_b.contents, 1u);
+            }
         }
 
         if (eff == BM_TOMO_HETERO) {
@@ -3141,7 +3161,26 @@ bm_status bm_gpu_tomo_fbp2d_f32(bm_gpu_tomo *eng,
         pthread_mutex_lock(&eng->lock);
         bm_tomo_mode eff = eng->mode;
         if (eff == BM_TOMO_AUTO) {
-            eff = BM_TOMO_GPU;
+            // A small 2D FBP is all fixed cost on the GPU: 93-604 us of
+            // per-call floor against 7 us of CPU arithmetic. The cut is
+            // angle-weighted pixels because the crossover follows n_angles,
+            // not the image size (64x64/16 loses 16x, 64x64/48 loses 5x).
+            const uint64_t work = (uint64_t)g->batch * (uint64_t)g->height *
+                                  (uint64_t)g->width * (uint64_t)g->n_angles;
+            if (any_priv || work > TOMO_FBP2D_AUTO_CPU_MAX_WORK) {
+                eff = BM_TOMO_GPU;
+            } else {
+                // One thread for every size this arm moves, at a cost of
+                // 1.5-6x against the pool at load ~10, because the pool is
+                // where the whole arm collapses under saturation: 32x32/32 is
+                // 6 us pooled and 908 us saturated, against 21 and 22 us on
+                // one thread. One thread is still under the GPU everywhere it
+                // is chosen: 77 us against 179 at 64x64/32.
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_fbp2d_f32(
+                    desc, (const float *)sino_b.contents,
+                    (const float *)th_b.contents, (float *)img_b.contents, 1u);
+            }
         }
 
         if (eff == BM_TOMO_HETERO) {
@@ -4240,7 +4279,23 @@ bm_status bm_gpu_tomo_tv_denoise_f32(bm_gpu_tomo *eng,
         pthread_mutex_lock(&eng->lock);
         bm_tomo_mode eff = eng->mode;
         if (eff == BM_TOMO_AUTO) {
-            eff = BM_TOMO_GPU;
+            // A small 2D denoise is CPU work; the 3D volume stays on the GPU
+            // (64^3 is 9x cheaper there), so the arm is 2D-only. Both engines
+            // pay for the iteration count, so it is in the work measure.
+            const uint64_t work = (uint64_t)desc->batch * (uint64_t)desc->nz *
+                                  (uint64_t)desc->ny * (uint64_t)desc->nx *
+                                  (uint64_t)desc->n_iters;
+            if (any_priv || desc->nz != 1u || work > TOMO_TV_AUTO_CPU_MAX_WORK) {
+                eff = BM_TOMO_GPU;
+            } else {
+                // One thread, for the same reason as fbp2d: 1x1x128x128 is
+                // 30 us pooled and 3031 us saturated, 118 and 125 on one
+                // thread, against 142 and 295 for the GPU.
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_tv_denoise_f32(
+                    desc, (const float *)f_b.contents, (float *)u_b.contents,
+                    1u);
+            }
         }
 
         if (eff == BM_TOMO_HETERO && desc->batch >= 2u) {
