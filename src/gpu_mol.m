@@ -59,6 +59,11 @@ MOL_HIDDEN void bm_mol_rdf_normalize(const uint32_t *counts, float *gr_out,
 #define MOL_ST_RANGE 2u
 #define MOL_PB_MAX_LEVELS 10u
 
+#define MOL_KABSCH_AUTO_CPU_LEGACY_WORK 65536ull
+#define MOL_KABSCH_AUTO_CPU_MAX_WORK 524288ull
+#define MOL_CONTACT_AUTO_CPU_LEGACY_WORK 65536ull
+#define MOL_CONTACT_AUTO_CPU_MAX_WORK 524288ull
+
 #define MOL_HETERO_CAL_CALLS 4u
 #define MOL_HETERO_WINDOW 64u
 #define MOL_HETERO_ALONE_TICK 32u
@@ -6265,21 +6270,34 @@ bm_status bm_gpu_mol_kabsch_rmsd_f32(bm_gpu_mol *ctx, bm_mol_buf mobile,
         }
 
         bm_mol_mode eff = ctx->mode;
+        const uint64_t prod = (uint64_t)B * (uint64_t)N;
         if (eff == BM_MOL_AUTO) {
+            // A batched Kabsch at 64 x 1,024 costs 1,696 us on the GPU and
+            // 98 us on one CPU thread: the GPU route is a per-call floor until
+            // the batch is far larger than the old 65,536 bound assumed.
             if (has_priv) eff = BM_MOL_GPU;
-            else if (B * N >= 524288u && B >= 64u) eff = BM_MOL_HETERO;
-            else if (B * N >= 65536u) eff = BM_MOL_GPU;
+            else if (prod >= 524288ull && B >= 64u) eff = BM_MOL_HETERO;
+            else if (prod >= MOL_KABSCH_AUTO_CPU_MAX_WORK) eff = BM_MOL_GPU;
             else eff = BM_MOL_CPU;
         }
 
         if (eff == BM_MOL_CPU) {
+            // The CPU engine splits the batch across the pool. The rows this
+            // cut adds pay more for the wake than the split returns once the
+            // machine is busy: at load 29 the same 128 x 1,024 call is 193 us
+            // on one thread and 1,384 us on the pool (71x at 64 x 2,048),
+            // against 2,313 us on the GPU. Rows the old 65,536 cut already
+            // kept on the CPU keep the engine's own thread count, where the
+            // pool is still 1.8-7x faster on a quiet machine.
+            bm_mol_kabsch_params p_cpu = *params;
+            if (prod >= MOL_KABSCH_AUTO_CPU_LEGACY_WORK) p_cpu.threads = 1u;
             return bm_cpu_mol_kabsch_rmsd_f32(
                 (const float *)shared_ptr(mobile),
                 (const float *)shared_ptr(ref),
                 (const float *)shared_ptr(weights),
                 (float *)shared_ptr(rot_out), (float *)shared_ptr(trans_out),
                 (float *)shared_ptr(rmsd_out), (float *)shared_ptr(aligned_out),
-                params, info);
+                &p_cpu, info);
         }
 
         uint64_t key = mol_shape_key(
@@ -6493,21 +6511,31 @@ bm_status bm_gpu_mol_contact_map_f32(bm_gpu_mol *ctx, bm_mol_buf coords,
         }
 
         bm_mol_mode eff = ctx->mode;
+        const uint64_t pairs = (uint64_t)B * (uint64_t)N * (uint64_t)N;
         if (eff == BM_MOL_AUTO) {
+            // A 256-atom single frame is 65,536 pairs and 195 us on the GPU
+            // against 37 us on the CPU: the GPU only pulls ahead past ~200k
+            // pairs, three times the old 65,536 bound.
             if (has_priv) eff = BM_MOL_GPU;
-            else if (B * N * N >= 16777216u && B >= 64u) eff = BM_MOL_HETERO;
-            else if (B * N * N >= 65536u) eff = BM_MOL_GPU;
+            else if (pairs >= 16777216ull && B >= 64u) eff = BM_MOL_HETERO;
+            else if (pairs >= MOL_CONTACT_AUTO_CPU_MAX_WORK) eff = BM_MOL_GPU;
             else eff = BM_MOL_CPU;
         }
 
         if (eff == BM_MOL_CPU) {
+            // Same thread trade as kabsch_rmsd: a single frame is one part
+            // anyway, and a small batch collapses on the pool when the machine
+            // is busy (430x at 8 frames x 128 atoms). Rows the old 65,536-pair
+            // cut already kept on the CPU keep the engine's own thread count.
+            bm_mol_contact_params p_cpu = *params;
+            if (pairs >= MOL_CONTACT_AUTO_CPU_LEGACY_WORK) p_cpu.threads = 1u;
             return bm_cpu_mol_contact_map_f32(
                 (const float *)shared_ptr(coords),
                 (const float *)shared_ptr(native_mask),
                 (float *)shared_ptr(dist_out), (float *)shared_ptr(contact_out),
                 (float *)shared_ptr(q_out),
                 (uint32_t *)shared_ptr(rdf_counts_out),
-                (float *)shared_ptr(rdf_gr_out), params, info);
+                (float *)shared_ptr(rdf_gr_out), &p_cpu, info);
         }
 
         uint64_t key = mol_shape_key(
