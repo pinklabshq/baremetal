@@ -62,12 +62,20 @@ bm_cpu_mcmc_diagnostics_range(const float *draws, float *rhat_out,
                               uint32_t *nf_out);
 
 #define MCMC_GPU_SPIN_TIMEOUT_NS 60000000000ull
-#define MCMC_HETERO_CAL_CALLS 4u
+#define MCMC_HETERO_CAL_CALLS 7u
+#define MCMC_HETERO_WINDOW 64u
+#define MCMC_HETERO_SPLIT_TOL 1.25
+#define MCMC_HETERO_STALE_RATIO 1.15
+#define MCMC_HETERO_STALE_SAMPLES 3u
+#define MCMC_HETERO_LIVE_SAMPLES 5u
+// Below this whole-input time a call is cheap enough that the ladder's repeat
+// samples cost more than the cold start they correct.
+#define MCMC_HETERO_CHEAP_NS 1000000.0
 #define MCMC_HETERO_RATE_WEIGHT 0.5
 #define MCMC_HETERO_SNAP_RATIO 1.15
 #define MCMC_HETERO_OH_CAP_NS 80000ull
 #define MCMC_HETERO_HYSTERESIS 0.02
-#define MCMC_HETERO_MIN_FRAC 0.25
+#define MCMC_HETERO_MIN_FRAC 0.0625
 #define MCMC_HETERO_MAX_FRAC 0.96
 #define MCMC_MAX_ELEMS ((size_t)1u << 30)
 #define MCMC_SVGD_MED_SUB 128u
@@ -5355,6 +5363,33 @@ typedef struct mcmc_hetero_state {
     double gpu_rate;
     double cpu_rate;
     double gpu_launch_ns;
+    // Whole-input wall time of each route, and of the last split, kept as the
+    // better of the samples taken. These, not the per-item rates, decide the
+    // fraction: a route whose whole run is slower than another route's cannot
+    // win whatever its per-item rate says.
+    double cpu_alone_ns;
+    double gpu_alone_ns;
+    double split_wall_ns;
+    // The fraction the best split sample was taken at, and the fraction of the
+    // call in flight. A kept split is placed at the fraction that measured
+    // fastest rather than at a rate extrapolation.
+    double split_frac;
+    double probe_frac;
+    // Consecutive split samples seen well above the recorded best. A best that
+    // no longer reproduces is not what a split costs, and the fraction has to
+    // move.
+    uint32_t split_stale;
+    // The last few whole-input samples of each route as they actually ran,
+    // probes and committed calls alike. A route's best sample says what it can
+    // do on a quiet machine, which is the wrong number to judge a split
+    // against: the median of these says what the route costs under the load the
+    // machine is under now.
+    double cpu_live[MCMC_HETERO_LIVE_SAMPLES];
+    double gpu_live[MCMC_HETERO_LIVE_SAMPLES];
+    uint32_t cpu_live_n;
+    uint32_t gpu_live_n;
+    uint32_t cpu_live_i;
+    uint32_t gpu_live_i;
 } mcmc_hetero_state;
 
 struct bm_gpu_mcmc {
@@ -5432,6 +5467,214 @@ static void update_latency(double *slot, uint64_t ns)
     }
 }
 
+// One more whole-input sample of a route as it actually ran.
+static void hetero_live_push(double *ring, uint32_t *n, uint32_t *at, double v)
+{
+    if (v <= 0.0) return;
+    ring[*at] = v;
+    *at = (*at + 1u) % MCMC_HETERO_LIVE_SAMPLES;
+    if (*n < MCMC_HETERO_LIVE_SAMPLES) (*n)++;
+}
+
+// The median of those samples, or 0 when there are none yet. A median and not a
+// mean: one call that caught the GPU, or one that caught a spinner, must not
+// move the number the decision turns on.
+static double hetero_live_median(const double *ring, uint32_t n)
+{
+    if (n == 0u) return 0.0;
+    double v[MCMC_HETERO_LIVE_SAMPLES];
+    for (uint32_t i = 0u; i < n; i++) {
+        double x = ring[i];
+        uint32_t j = i;
+        while (j > 0u && v[j - 1u] > x) {
+            v[j] = v[j - 1u];
+            j--;
+        }
+        v[j] = x;
+    }
+    if ((n & 1u) != 0u) return v[n / 2u];
+    return 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
+}
+
+// What a route costs now: its live median when calls have run on it, and its
+// best sample while it has not.
+static double hetero_arm_cost(const mcmc_hetero_state *tr, int arm)
+{
+    // Two samples, not one: a single call is as likely to be a quiet moment as
+    // the best sample was, and a route that displaces a kept split on one lucky
+    // call takes the rest of the run with it.
+    if (arm == 1) {
+        if (tr->cpu_live_n >= 2u) {
+            const double m = hetero_live_median(tr->cpu_live, tr->cpu_live_n);
+            if (m > 0.0) return m;
+        }
+        return tr->cpu_alone_ns;
+    }
+    if (tr->gpu_live_n >= 2u) {
+        const double m = hetero_live_median(tr->gpu_live, tr->gpu_live_n);
+        if (m > 0.0) return m;
+    }
+    return tr->gpu_alone_ns;
+}
+
+// The cheaper of the two whole-input routes, or 0 when neither has been
+// measured. A route whose whole run is slower than this cannot help any split
+// of the two.
+static double hetero_best_arm_ns(const mcmc_hetero_state *tr)
+{
+    double best = 0.0;
+    if (tr->cpu_alone_ns > 0.0) best = tr->cpu_alone_ns;
+    if (tr->gpu_alone_ns > 0.0 && (best <= 0.0 || tr->gpu_alone_ns < best)) {
+        best = tr->gpu_alone_ns;
+    }
+    return best;
+}
+
+// The split that makes the two routes finish together, from the whole-input
+// times already measured. A split can only beat the faster route near the point
+// where both finish at the same moment, so that is the one split worth
+// measuring.
+static double hetero_equal_frac(const mcmc_hetero_state *tr, double fallback)
+{
+    if (tr->cpu_alone_ns <= 0.0 || tr->gpu_alone_ns <= 0.0) return fallback;
+    double f = tr->cpu_alone_ns / (tr->cpu_alone_ns + tr->gpu_alone_ns);
+    if (f <= 0.0) return fallback;
+    if (f > MCMC_HETERO_MAX_FRAC) f = MCMC_HETERO_MAX_FRAC;
+    return f;
+}
+
+// The fraction the split is measured at. The balance point above assumes both
+// routes cost the same per item at every share, and they do not: the CPU's
+// partial-range path is slower per chain than its whole-input path, so on a
+// shape where the GPU wins, a split at the balance point can cost more than the
+// GPU alone. hmc 512x128x4096 is the measured case (frac 0.80 -> 12.1 ms, frac
+// 0.90 -> 7.66 ms, GPU alone 8.30 ms). So probe halfway from the balance point
+// toward the faster route, which is where overlap can still pay.
+// The floor under the fraction has to sit below the balance point of the
+// shapes that have one: on nuts 64x32x256 the CPU is 5x cheaper per chain
+// than the GPU, so the balance is frac 0.16, and a floor at 0.25 pins the
+// split at 16 chains and a 2.8 ms GPU tail -- more than the CPU alone, so
+// the split loses and the row falls back to the CPU (measured on that row:
+// 10 chains 1.80 ms, 16 chains 2.65-2.96 ms, 46 chains 8.12 ms). One chain
+// in sixteen is the smallest share still worth planning.
+static double hetero_split_probe_frac(const mcmc_hetero_state *tr, double from,
+                                      double fallback)
+{
+    const double bal = hetero_equal_frac(tr, fallback);
+    const double f = (bal >= 0.5) ? 0.5 * (from + 1.0) : 0.5 * from;
+    if (f < MCMC_HETERO_MIN_FRAC) return MCMC_HETERO_MIN_FRAC;
+    if (f > MCMC_HETERO_MAX_FRAC) return MCMC_HETERO_MAX_FRAC;
+    return f;
+}
+
+// Take one whole-input sample of a split: keep the better of the samples, and
+// forget a best that stops reproducing. A split's first sample of a shape is
+// cold in the same way the routes' samples are, so the better one is kept; but
+// a best is only useful while it still reproduces. When the machine gets
+// busier, or another process takes the GPU, every later split call costs more
+// than the number the decision holds, and the only other re-check is the
+// 64-call window tick, which a 35-call run never reaches. After a few samples
+// well above the best, that best is not what a split costs any more -- and
+// neither are the two routes' bests, which were taken before the machine
+// changed, so falling back to them trades a stale split for a stale route
+// (nuts 64x32x256 read 1.396 under 12 spinners that way). All three records are
+// dropped and the ladder re-measures both routes and one split under the load
+// the machine is under now.
+static void hetero_split_sample(mcmc_hetero_state *tr, double wall_ns)
+{
+    if (wall_ns <= 0.0 || tr->split_wall_ns <= 0.0) {
+        tr->split_wall_ns = wall_ns;
+        tr->split_stale = 0u;
+        if (tr->probe_frac > 0.0 && tr->probe_frac < 1.0) {
+            tr->split_frac = tr->probe_frac;
+        }
+        return;
+    }
+    if (wall_ns < tr->split_wall_ns) {
+        tr->split_wall_ns = wall_ns;
+        tr->split_stale = 0u;
+        if (tr->probe_frac > 0.0 && tr->probe_frac < 1.0) {
+            tr->split_frac = tr->probe_frac;
+        }
+        return;
+    }
+    if (wall_ns > tr->split_wall_ns * MCMC_HETERO_STALE_RATIO) {
+        if (++tr->split_stale >= MCMC_HETERO_STALE_SAMPLES) {
+            tr->split_wall_ns = 0.0;
+            tr->split_frac = 0.0;
+            tr->probe_frac = 0.0;
+            tr->split_stale = 0u;
+            tr->cpu_alone_ns = 0.0;
+            tr->gpu_alone_ns = 0.0;
+            tr->cpu_live_n = 0u;
+            tr->gpu_live_n = 0u;
+            tr->cpu_live_i = 0u;
+            tr->gpu_live_i = 0u;
+            tr->calls = 1u;
+        }
+        return;
+    }
+    tr->split_stale = 0u;
+}
+
+// Place the fraction from what was actually measured: the cheapest of the two
+// whole-input routes and the split. A route that wins sets the fraction to
+// exactly 0 or 1 so the clamp cannot pin the answer; a split within
+// MCMC_HETERO_SPLIT_TOL of the winner keeps the call and the rate estimate
+// places it, because overlap is worth more than the raw comparison shows.
+static void hetero_decide(mcmc_hetero_state *tr)
+{
+    // The route is chosen, and the split is judged, on what each route costs
+    // now rather than on the best sample either has ever managed. A route whose
+    // best was taken in a quiet moment and whose live calls cost 40% more would
+    // otherwise keep the call away from a split that is cheaper on average --
+    // diag 7x500x64 read 1.09-1.29 that way.
+    const double cpu_now = hetero_arm_cost(tr, 1);
+    const double gpu_now = hetero_arm_cost(tr, 2);
+    if (cpu_now <= 0.0 && gpu_now <= 0.0) return;
+    int best_arm = 0;   // 0 = split, 1 = CPU alone, 2 = GPU alone
+    if (cpu_now > 0.0 && (gpu_now <= 0.0 || cpu_now <= gpu_now)) {
+        best_arm = 1;
+    } else if (gpu_now > 0.0) {
+        best_arm = 2;
+    }
+    const double now = (best_arm == 1) ? cpu_now : gpu_now;
+    if (tr->split_wall_ns > 0.0 && now > 0.0 &&
+        tr->split_wall_ns <= now * MCMC_HETERO_SPLIT_TOL) {
+        best_arm = 0;
+    }
+    if (best_arm == 1) {
+        tr->gpu_frac = 0.0;
+        return;
+    }
+    if (best_arm == 2) {
+        tr->gpu_frac = 1.0;
+        return;
+    }
+    // A split is kept: place it at the fraction that measured fastest, which is
+    // a measurement, not an extrapolation from two whole-input rates.
+    if (tr->split_frac > 0.0 && tr->split_frac < 1.0) {
+        tr->gpu_frac = tr->split_frac;
+        return;
+    }
+    double nf = tr->gpu_frac;
+    if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
+        nf = tr->gpu_rate / (tr->gpu_rate + tr->cpu_rate);
+    }
+    if (nf < MCMC_HETERO_MIN_FRAC) {
+        // Past the floor the estimate is dominated by the CPU, so do not park
+        // at MIN_FRAC: hand the whole call to the CPU.
+        tr->gpu_frac = (nf < 0.5 * MCMC_HETERO_MIN_FRAC) ? 0.0
+                                                        : MCMC_HETERO_MIN_FRAC;
+    } else if (nf > MCMC_HETERO_MAX_FRAC) {
+        tr->gpu_frac = (nf > 0.5 * (1.0 + MCMC_HETERO_MAX_FRAC))
+                           ? 1.0
+                           : MCMC_HETERO_MAX_FRAC;
+    } else if (fabs(nf - tr->gpu_frac) >= MCMC_HETERO_HYSTERESIS) {
+        tr->gpu_frac = nf;
+    }
+}
+
 static int want_hetero_cal_wait(bm_gpu_mcmc *eng, int op, uint64_t key)
 {
     if (eng->user_split_frac > 0.0f) return 0;
@@ -5443,8 +5686,14 @@ static int want_hetero_cal_wait(bm_gpu_mcmc *eng, int op, uint64_t key)
 }
 
 static double hetero_choose_frac(bm_gpu_mcmc *eng, int op, uint64_t key,
-                                 double total_work, double init_frac)
+                                 double total_work, double init_frac,
+                                 int *route_out, int *probe_out)
 {
+    // route_out: 0 = split at the returned fraction, 1 = the CPU alone,
+    // 2 = the GPU alone. probe_out says whether this call is a rung of the
+    // ladder, i.e. whether its whole-input time is worth recording.
+    *route_out = 0;
+    *probe_out = 0;
     if (eng->user_split_frac > 0.0f) {
         double f = (double)eng->user_split_frac;
         if (f < 0.001) f = 0.001;
@@ -5463,8 +5712,19 @@ static double hetero_choose_frac(bm_gpu_mcmc *eng, int op, uint64_t key,
         tr->gpu_rate = 0.0;
         tr->cpu_rate = 0.0;
         tr->gpu_launch_ns = 0.0;
+        tr->cpu_alone_ns = 0.0;
+        tr->gpu_alone_ns = 0.0;
+        tr->split_wall_ns = 0.0;
+        tr->split_frac = 0.0;
+        tr->probe_frac = 0.0;
+        tr->split_stale = 0u;
+        tr->cpu_live_n = 0u;
+        tr->gpu_live_n = 0u;
+        tr->cpu_live_i = 0u;
+        tr->gpu_live_i = 0u;
     }
-    if (tr->analytical_pending != 0u && tr->gpu_rate > 0.0 &&
+    if (tr->split_frac <= 0.0 && tr->gpu_frac > 0.0 && tr->gpu_frac < 1.0 &&
+        tr->analytical_pending != 0u && tr->gpu_rate > 0.0 &&
         tr->cpu_rate > 0.0 && total_work > 0.0) {
         tr->analytical_pending = 0u;
         const double denom = tr->gpu_rate + tr->cpu_rate;
@@ -5476,7 +5736,122 @@ static double hetero_choose_frac(bm_gpu_mcmc *eng, int op, uint64_t key,
             tr->gpu_frac = f;
         }
     }
-    return tr->gpu_frac;
+    // Measure both routes and one split before trusting any of them, and keep
+    // the better of two samples of each so no route is judged by its cold start:
+    // the first GPU call of a shape compiles its pipeline, the first CPU call
+    // spins the pool up. Call 0 is the split at the default fraction, which is
+    // what the caller paid for the first call before, so the ladder does not
+    // move a large shape's first call onto the slow route: hmc 512x128x4096
+    // would pay the 32 ms CPU alone on call 0 instead of the 9.7 ms split.
+    const uint32_t c = tr->calls++;
+    // A shape whose whole CPU call is under a millisecond gets one sample per
+    // route and two split samples instead of two of each: the repeats of the
+    // routes go, because a cold route sample is most of the measurement at this
+    // size, and the split keeps both of its samples, because the split is what
+    // the decision has to be able to justify keeping. The repeats exist so a
+    // cold start is not counted, but at this size the cold sample is most of the
+    // measurement and the ladder itself is a large share of the run: on diag
+    // 7x500x64 (0.55 ms a call) seven rungs cost 660 us a call against 554 for
+    // the base's own calibration, which was the whole of that row's 7% on a
+    // 35-call median, while its steady calls were already at parity (520 against
+    // 518). Every route's record still improves from the calls the decision
+    // makes afterwards.
+    const int cheap = (tr->cpu_alone_ns > 0.0 &&
+                       tr->cpu_alone_ns < MCMC_HETERO_CHEAP_NS);
+    double f = tr->gpu_frac;
+    if (c == 0u) {
+        *probe_out = 1;
+        tr->probe_frac = init_frac;
+        return init_frac;
+    }
+    if (c == 1u) {
+        *route_out = 1;
+        *probe_out = 1;
+        return tr->gpu_frac;
+    }
+    // The cheap ladder's split samples: the split is the plan that needs a
+    // record before a route may displace it, so its samples are the ones worth
+    // paying for when the repeats have to go.
+    if (cheap && (c == 3u || c == 4u)) {
+        *probe_out = 1;
+        f = hetero_split_probe_frac(tr, hetero_equal_frac(tr, init_frac), init_frac);
+        tr->probe_frac = f;
+        return f;
+    }
+    if (c == 2u || (c == 3u && !cheap)) {
+        *route_out = 2;
+        *probe_out = 1;
+        return tr->gpu_frac;
+    }
+    if (c == 4u && !cheap) {
+        *route_out = 1;
+        *probe_out = 1;
+        return tr->gpu_frac;
+    }
+    if (c == 5u && !cheap) {
+        *probe_out = 1;
+        f = hetero_split_probe_frac(tr, hetero_equal_frac(tr, init_frac),
+                                    init_frac);
+        tr->probe_frac = f;
+        return f;
+    }
+    if (c == 6u && !cheap) {
+        // The split pays the same cold-start penalty the routes do: its first
+        // run of a shape warms the CPU pool's partial-range path, so it reads
+        // far worse than it settles at. Sample it twice while it is still close
+        // enough to the winning route to matter.
+        const double best = hetero_best_arm_ns(tr);
+        if (tr->split_wall_ns > 0.0 && best > 0.0 &&
+            tr->split_wall_ns < 2.0 * best) {
+            *probe_out = 1;
+            f = (tr->probe_frac > 0.0) ? tr->probe_frac
+                                       : hetero_split_probe_frac(
+                                             tr, hetero_equal_frac(tr, init_frac),
+                                             init_frac);
+            tr->probe_frac = f;
+            return f;
+        }
+        if (tr->gpu_frac >= 1.0) {
+            *route_out = 2;
+        } else if (tr->gpu_frac <= 0.0) {
+            *route_out = 1;
+        } else {
+            *probe_out = 1;
+            f = (tr->split_frac > 0.0) ? tr->split_frac
+                                       : hetero_equal_frac(tr, init_frac);
+            tr->probe_frac = f;
+            return f;
+        }
+        return tr->gpu_frac;
+    }
+    if ((c & (MCMC_HETERO_WINDOW - 1u)) == 0u) {
+        // Re-measure the route this fraction committed to, so a machine that
+        // got busier can move the fraction to the other one. A committed split
+        // is re-probed one step further toward the faster route, so a split that
+        // was placed by a cold sample can still move.
+        *probe_out = 1;
+        if (tr->gpu_frac >= 1.0) {
+            *route_out = 2;
+            return tr->gpu_frac;
+        }
+        if (tr->gpu_frac <= 0.0) {
+            *route_out = 1;
+            return tr->gpu_frac;
+        }
+        f = hetero_split_probe_frac(tr, tr->gpu_frac, init_frac);
+        tr->probe_frac = f;
+        return f;
+    }
+    if (tr->gpu_frac >= 1.0) {
+        *route_out = 2;
+        return tr->gpu_frac;
+    }
+    if (tr->gpu_frac <= 0.0) {
+        *route_out = 1;
+        return tr->gpu_frac;
+    }
+    tr->probe_frac = f;
+    return f;
 }
 
 static void hetero_record(bm_gpu_mcmc *eng, int op, uint64_t key,
@@ -5488,9 +5863,10 @@ static void hetero_record(bm_gpu_mcmc *eng, int op, uint64_t key,
     if (eng->user_split_frac > 0.0f) return;
     mcmc_hetero_state *tr = &eng->hetero[op];
     if (tr->key != key) return;
-    const uint32_t prev_calls = tr->calls++;
-    if (prev_calls == 0u) return;
     update_rate(&tr->cpu_rate, cpu_work, cpu_dur_ns);
+    // The split's whole-input cost, which is what the decision compares against
+    // the two routes.
+    if (gpu_wall_ns > 0ull) hetero_split_sample(tr, (double)gpu_wall_ns);
     if (used_wait_ts) {
         tr->recal = 0u;
         tr->early_streak = 0u;
@@ -5523,17 +5899,72 @@ static void hetero_record(bm_gpu_mcmc *eng, int op, uint64_t key,
     } else if (gpu_wall_ns > 0ull && cpu_dur_ns > 0ull) {
         tr->early_streak = 0u;
         tr->recal_done = 1u;
-        const double diff = (double)gpu_wall_ns - (double)cpu_dur_ns;
-        const double scale =
-            (double)(gpu_wall_ns > cpu_dur_ns ? gpu_wall_ns : cpu_dur_ns);
-        if (scale > 0.0 && diff > 0.04 * scale) {
-            double step = -0.20 * (diff / scale);
-            if (step < -0.08) step = -0.08;
-            double nf = tr->gpu_frac + step;
-            if (nf < MCMC_HETERO_MIN_FRAC) nf = MCMC_HETERO_MIN_FRAC;
-            tr->gpu_frac = nf;
+    }
+    hetero_decide(tr);
+}
+
+// Record a whole-input sample of one route. arm: 1 = the CPU alone, 2 = the GPU
+// alone. Keeps the better of the samples so a route is not judged by its cold
+// start, then re-places the fraction: this is what lets a route that wins move
+// the fraction to exactly 0 or 1.
+// arm: 1 = the CPU alone, 2 = the GPU alone. is_probe says whether this call was
+// a rung of the ladder: every call on a route is a live sample of what that
+// route costs now, but only a rung is allowed to move the best the route has
+// managed, because a committed call is measured against a different plan.
+static void hetero_record_arm(bm_gpu_mcmc *eng, int op, uint64_t key, int arm,
+                              double work, double wall_ns, int is_probe)
+{
+    if (eng->user_split_frac > 0.0f) return;
+    if (wall_ns <= 0.0) return;
+    mcmc_hetero_state *tr = &eng->hetero[op];
+    if (tr->key != key) return;
+    if (arm == 1) {
+        hetero_live_push(tr->cpu_live, &tr->cpu_live_n, &tr->cpu_live_i, wall_ns);
+        if (is_probe != 0) {
+            if (tr->cpu_alone_ns <= 0.0 || wall_ns < tr->cpu_alone_ns) {
+                tr->cpu_alone_ns = wall_ns;
+            }
+            update_rate(&tr->cpu_rate, work, (uint64_t)wall_ns);
+        }
+    } else {
+        hetero_live_push(tr->gpu_live, &tr->gpu_live_n, &tr->gpu_live_i, wall_ns);
+        if (is_probe != 0) {
+            if (tr->gpu_alone_ns <= 0.0 || wall_ns < tr->gpu_alone_ns) {
+                tr->gpu_alone_ns = wall_ns;
+            }
+            update_rate(&tr->gpu_rate, work, (uint64_t)wall_ns);
         }
     }
+    hetero_decide(tr);
+}
+
+// Record the wall time of a whole split call, for the one path whose own
+// record runs once per iteration (svgd): an iteration is not the call, and
+// comparing an iteration against a whole-input route sample would always prefer
+// the split.
+static void hetero_record_split_wall(bm_gpu_mcmc *eng, int op, uint64_t key,
+                                     double wall_ns)
+{
+    if (eng->user_split_frac > 0.0f || wall_ns <= 0.0) return;
+    mcmc_hetero_state *tr = &eng->hetero[op];
+    if (tr->key != key) return;
+    hetero_split_sample(tr, wall_ns);
+    hetero_decide(tr);
+}
+
+// The whole input on the GPU. When this call is the GPU-alone rung of the
+// ladder, its wall time is recorded so the record can compare the two routes.
+static bm_status commit_whole_gpu_locked(bm_gpu_mcmc *eng, id<MTLCommandBuffer> cb,
+                                         double *gpu_ns_out, int op, uint64_t key,
+                                         double work, int is_probe)
+{
+    const uint64_t t0 = bm_cpu_now_ns();
+    bm_status st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out);
+    if (st == BM_OK) {
+        hetero_record_arm(eng, op, key, 2, work,
+                          (double)(bm_cpu_now_ns() - t0), is_probe);
+    }
+    return st;
 }
 
 static uint32_t plan_aligned_split(uint32_t total, uint64_t step, double frac)
@@ -6587,6 +7018,7 @@ bm_status bm_gpu_mcmc_hmc_f32(bm_gpu_mcmc *ctx, const bm_mcmc_model_desc *model,
         const uint32_t C = params->n_chains;
         const uint32_t D = model->dim;
         uint32_t g_chains = C;
+        int route = 0, probe = 0;
         const uint64_t skey = shape_key_mcmc(
             (uint32_t)model->kind, C, D,
             model->kind == BM_MCMC_MODEL_BAYES_LOGREG ? model->n_data
@@ -6607,13 +7039,44 @@ bm_status bm_gpu_mcmc_hmc_f32(bm_gpu_mcmc *ctx, const bm_mcmc_model_desc *model,
             const double init_f =
                 model->kind == BM_MCMC_MODEL_BAYES_LOGREG ? 0.85 : 0.72;
             const double frac = hetero_choose_frac(
-                ctx, MCMC_OP_HMC, skey, (double)C * (double)D, init_f);
-            g_chains = plan_aligned_split(C, step, frac);
-            if (g_chains == 0u || g_chains >= C) {
-                // Fallback to GPU if shape cannot be split 128B-disjointly.
+                ctx, MCMC_OP_HMC, skey, (double)C * (double)D, init_f, &route,
+                &probe);
+            if (route == 1) {
+                // The CPU alone won the whole-input comparison. That is a route
+                // of its own: a fraction of zero cannot express it here, because
+                // a zero split means the whole input on the GPU.
+                eff = BM_MCMC_CPU;
+            } else if (route == 2) {
+                // The GPU alone. Forcing it here matters: planning it from the
+                // fraction would run a split whenever the fraction is still the
+                // default, which leaves the GPU-alone rung unmeasured and the
+                // decision comparing the split against the CPU alone.
                 g_chains = C;
                 eff = BM_MCMC_GPU;
+            } else {
+                g_chains = plan_aligned_split(C, step, frac);
+                if (g_chains == 0u || g_chains >= C) {
+                    // Fallback to GPU if shape cannot be split 128B-disjointly.
+                    g_chains = C;
+                    eff = BM_MCMC_GPU;
+                }
             }
+        }
+
+        if (eff == BM_MCMC_CPU) {
+            const uint64_t t0 = bm_cpu_now_ns();
+            st = bm_cpu_mcmc_hmc_f32(
+                model, &cm, im != nil ? (const float *)im.contents : NULL,
+                (const float *)qi.contents, (float *)qf.contents,
+                dr != nil ? (float *)dr.contents : NULL,
+                ac != nil ? (float *)ac.contents : NULL, params, info);
+            if (st == BM_OK) {
+                hetero_record_arm(ctx, MCMC_OP_HMC, skey, 1,
+                                  (double)C * (double)D,
+                                  (double)(bm_cpu_now_ns() - t0), probe);
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
         }
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
@@ -6679,8 +7142,10 @@ bm_status bm_gpu_mcmc_hmc_f32(bm_gpu_mcmc *ctx, const bm_mcmc_model_desc *model,
             }
             st = (gst != BM_OK) ? gst : cst;
         } else {
-            st = commit_and_wait_locked(ctx, cb, 0,
-                                        info != NULL ? &gpu_ns : NULL);
+            st = commit_whole_gpu_locked(ctx, cb,
+                                         info != NULL ? &gpu_ns : NULL,
+                                         MCMC_OP_HMC, skey,
+                                         (double)C * (double)D, probe);
         }
 
         if (st == BM_OK && info != NULL) {
@@ -7031,6 +7496,7 @@ bm_status bm_gpu_mcmc_nuts_f32(bm_gpu_mcmc *ctx,
         const uint32_t C = params->n_chains;
         const uint32_t D = model->dim;
         uint32_t g_chains = C;
+        int route = 0, probe = 0;
         const uint64_t skey =
             shape_key_mcmc((uint32_t)model->kind, C, D, params->max_depth);
         if (eff == BM_MCMC_HETERO) {
@@ -7044,12 +7510,37 @@ bm_status bm_gpu_mcmc_nuts_f32(bm_gpu_mcmc *ctx,
                 step = lcm_u64(step, cacheline_step_u64(sizeof(float)));
             }
             const double frac = hetero_choose_frac(
-                ctx, MCMC_OP_NUTS, skey, (double)C * (double)D, 0.72);
-            g_chains = plan_aligned_split(C, step, frac);
-            if (g_chains == 0u || g_chains >= C) {
+                ctx, MCMC_OP_NUTS, skey, (double)C * (double)D, 0.72, &route,
+                &probe);
+            if (route == 1) {
+                eff = BM_MCMC_CPU;
+            } else if (route == 2) {
                 g_chains = C;
                 eff = BM_MCMC_GPU;
+            } else {
+                g_chains = plan_aligned_split(C, step, frac);
+                if (g_chains == 0u || g_chains >= C) {
+                    g_chains = C;
+                    eff = BM_MCMC_GPU;
+                }
             }
+        }
+
+        if (eff == BM_MCMC_CPU) {
+            const uint64_t t0 = bm_cpu_now_ns();
+            st = bm_cpu_mcmc_nuts_f32(
+                model, &cm, im != nil ? (const float *)im.contents : NULL,
+                (const float *)qi.contents, (float *)qf.contents,
+                dr != nil ? (float *)dr.contents : NULL,
+                ac != nil ? (float *)ac.contents : NULL,
+                dp != nil ? (uint32_t *)dp.contents : NULL, params, info);
+            if (st == BM_OK) {
+                hetero_record_arm(ctx, MCMC_OP_NUTS, skey, 1,
+                                  (double)C * (double)D,
+                                  (double)(bm_cpu_now_ns() - t0), probe);
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
         }
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
@@ -7116,8 +7607,10 @@ bm_status bm_gpu_mcmc_nuts_f32(bm_gpu_mcmc *ctx,
             }
             st = (gst != BM_OK) ? gst : cst;
         } else {
-            st = commit_and_wait_locked(ctx, cb, 0,
-                                        info != NULL ? &gpu_ns : NULL);
+            st = commit_whole_gpu_locked(ctx, cb,
+                                         info != NULL ? &gpu_ns : NULL,
+                                         MCMC_OP_NUTS, skey,
+                                         (double)C * (double)D, probe);
         }
 
         if (st == BM_OK && info != NULL) {
@@ -7558,12 +8051,30 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
         const uint64_t step = cacheline_step_u64((uint64_t)D * sizeof(float));
         const uint64_t skey = shape_key_mcmc((uint32_t)model->kind, M, D,
                                              params->n_iters);
+        int route = 0, probe = 0;
 
+        const uint64_t t_call0 = bm_cpu_now_ns();
         if (eff == BM_MCMC_HETERO && (uint64_t)M >= 2ull * step) {
             const double frac = hetero_choose_frac(
                 ctx, MCMC_OP_SVGD, skey, (double)M * (double)M * (double)D,
-                0.85);
-            const uint32_t g_m = plan_aligned_split(M, step, frac);
+                0.85, &route, &probe);
+            if (route == 1) {
+                const uint64_t t0 = bm_cpu_now_ns();
+                bm_status cst = bm_cpu_mcmc_svgd_f32(
+                    model, &cm, (const float *)xi.contents,
+                    (float *)xf.contents,
+                    ac != nil ? (float *)ac.contents : NULL, params, info);
+                if (cst == BM_OK) {
+                    hetero_record_arm(ctx, MCMC_OP_SVGD, skey, 1,
+                                      (double)M * (double)M * (double)D,
+                                      (double)(bm_cpu_now_ns() - t0), probe);
+                }
+                pthread_mutex_unlock(&ctx->lock);
+                return cst;
+            }
+            const uint32_t g_m = (route == 0)
+                                     ? plan_aligned_split(M, step, frac)
+                                     : 0u;
             if (g_m > 0u && g_m < M) {
                 BmMcmcScratch *sc = ctx->sync_scratch;
                 const size_t md_bytes = (size_t)M * (size_t)D * sizeof(float);
@@ -7854,13 +8365,15 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                             cb2.status == MTLCommandBufferStatusError)
                             gst = BM_ERR_GPU;
                     }
-                    const uint64_t gpu_wall = bm_cpu_now_ns() - t_start;
+                    // gpu_wall_ns is 0 on purpose: this runs once per
+                    // iteration, so it is not the call's wall and must not
+                    // become the split's sample (see below).
                     if (gst == BM_OK && cst == BM_OK) {
                         hetero_record(ctx, MCMC_OP_SVGD, skey,
                                       (double)g_m * (double)M * (double)D,
                                       (double)(M - g_m) * (double)M * (double)D,
-                                      commit_ns, cb2, cpu_dur, gpu_wall,
-                                      cal_wait, gpu_early);
+                                      commit_ns, cb2, cpu_dur, 0ull, cal_wait,
+                                      gpu_early);
                     }
                     st = gst != BM_OK ? gst : cst;
                     if (st != BM_OK) {
@@ -7885,6 +8398,8 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                             : BM_MCMC_STATUS_OK;
                     info->gpu_ns = total_gpu_ns;
                 }
+                hetero_record_split_wall(ctx, MCMC_OP_SVGD, skey,
+                                         (double)(bm_cpu_now_ns() - t_call0));
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_OK;
             }
@@ -7905,7 +8420,9 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
             return st;
         }
         double gpu_ns = 0.0;
-        st = commit_and_wait_locked(ctx, cb, 0, info != NULL ? &gpu_ns : NULL);
+        st = commit_whole_gpu_locked(
+            ctx, cb, info != NULL ? &gpu_ns : NULL, MCMC_OP_SVGD, skey,
+            (double)M * (double)M * (double)D, probe);
         if (st == BM_OK && info != NULL) {
             const float *mp =
                 (const float *)ctx->sync_scratch->_sh[MCMC_SC_SH_META].contents;
@@ -8420,6 +8937,7 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
         const uint32_t R = params->n_replicas;
         const uint32_t D = model->dim;
         uint32_t g_ens = C;
+        int route = 0, probe = 0;
         const uint64_t skey = shape_key_mcmc((uint32_t)model->kind, C, R, D);
         if (eff == BM_MCMC_HETERO) {
             uint64_t step =
@@ -8434,12 +8952,39 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
                                cacheline_step_u64((uint64_t)R * sizeof(float)));
             }
             const double frac = hetero_choose_frac(
-                ctx, MCMC_OP_PT, skey, (double)C * (double)R * (double)D, 0.80);
-            g_ens = plan_aligned_split(C, step, frac);
-            if (g_ens == 0u || g_ens >= C) {
+                ctx, MCMC_OP_PT, skey, (double)C * (double)R * (double)D, 0.80,
+                &route, &probe);
+            if (route == 1) {
+                eff = BM_MCMC_CPU;
+            } else if (route == 2) {
                 g_ens = C;
                 eff = BM_MCMC_GPU;
+            } else {
+                g_ens = plan_aligned_split(C, step, frac);
+                if (g_ens == 0u || g_ens >= C) {
+                    g_ens = C;
+                    eff = BM_MCMC_GPU;
+                }
             }
+        }
+
+        if (eff == BM_MCMC_CPU) {
+            const uint64_t t0 = bm_cpu_now_ns();
+            st = bm_cpu_mcmc_pt_mala_f32(
+                model, &cm, bb != nil ? (const float *)bb.contents : NULL,
+                sb != nil ? (const float *)sb.contents : NULL,
+                (const float *)qi.contents, (float *)qf.contents,
+                cd != nil ? (float *)cd.contents : NULL,
+                ac != nil ? (float *)ac.contents : NULL,
+                sw != nil ? (float *)sw.contents : NULL, params, info);
+            if (st == BM_OK) {
+                hetero_record_arm(
+                    ctx, MCMC_OP_PT, skey, 1,
+                    (double)C * (double)R * (double)D,
+                    (double)(bm_cpu_now_ns() - t0), probe);
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
         }
 
         float *b_arr = NULL;
@@ -8572,8 +9117,9 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
                 }
             }
         } else {
-            st = commit_and_wait_locked(ctx, cb, 0,
-                                        info != NULL ? &gpu_ns : NULL);
+            st = commit_whole_gpu_locked(
+                ctx, cb, info != NULL ? &gpu_ns : NULL, MCMC_OP_PT, skey,
+                (double)C * (double)R * (double)D, probe);
         }
 
         if (st == BM_OK && info != NULL) {
@@ -9046,6 +9592,7 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
         pthread_mutex_lock(&ctx->lock);
         const uint32_t D = params->dim;
         uint32_t g_d = D;
+        int route = 0, probe = 0;
         const uint64_t skey =
             shape_key_mcmc(params->n_chains, params->n_draws, D, 0u);
         if (eff == BM_MCMC_HETERO) {
@@ -9053,12 +9600,35 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
             const double frac = hetero_choose_frac(
                 ctx, MCMC_OP_DIAG, skey,
                 (double)params->n_chains * (double)params->n_draws * (double)D,
-                0.70);
-            g_d = plan_aligned_split(D, step, frac);
-            if (g_d == 0u || g_d >= D) {
+                0.70, &route, &probe);
+            if (route == 1) {
+                eff = BM_MCMC_CPU;
+            } else if (route == 2) {
                 g_d = D;
                 eff = BM_MCMC_GPU;
+            } else {
+                g_d = plan_aligned_split(D, step, frac);
+                if (g_d == 0u || g_d >= D) {
+                    g_d = D;
+                    eff = BM_MCMC_GPU;
+                }
             }
+        }
+
+        if (eff == BM_MCMC_CPU) {
+            const uint64_t t0 = bm_cpu_now_ns();
+            st = bm_cpu_mcmc_diagnostics_f32(
+                (const float *)dr.contents, (float *)rh.contents,
+                (float *)es.contents, mn != nil ? (float *)mn.contents : NULL,
+                vr != nil ? (float *)vr.contents : NULL, params, info);
+            if (st == BM_OK) {
+                hetero_record_arm(ctx, MCMC_OP_DIAG, skey, 1,
+                                  (double)params->n_chains *
+                                      (double)params->n_draws * (double)D,
+                                  (double)(bm_cpu_now_ns() - t0), probe);
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
         }
 
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
@@ -9134,8 +9704,10 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
             }
             st = gst != BM_OK ? gst : cst;
         } else {
-            st = commit_and_wait_locked(ctx, cb, 0,
-                                        info != NULL ? &gpu_ns : NULL);
+            st = commit_whole_gpu_locked(
+                ctx, cb, info != NULL ? &gpu_ns : NULL, MCMC_OP_DIAG, skey,
+                (double)params->n_chains * (double)params->n_draws * (double)D,
+                probe);
         }
 
         if (st == BM_OK && info != NULL) {
