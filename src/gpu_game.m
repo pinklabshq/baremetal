@@ -5827,8 +5827,20 @@ bm_status bm_gpu_game_zerosum_f32(bm_gpu_game *ctx, bm_game_buf a_in,
         const uint32_t ng = params->n_games, m = params->m, n = params->n;
         bm_game_mode eff = ctx->mode;
         if (eff == BM_GAME_AUTO) {
-            if (any_priv) eff = BM_GAME_GPU;
-            else if ((uint64_t)ng * m * n * params->n_iters < 524288ull) {
+            // The GPU arm gives one threadgroup of 16 lanes two games, so it only has anything to run once
+            // there are hundreds of parallel games; at ng=1 one core does all the iterations and the CPU
+            // is 24x faster. Iterations scale both arms linearly and the GPU's fixed cost is per call, so
+            // they only gate the work floor, not the choice of arm.
+            //
+            // The ng term stops at 16 because that is where the CPU arm's lead survives a loaded machine.
+            // The arm runs min(10, ng/4) threads, so a big ng is also the slowest case when the box is
+            // busy: under 12 spinners ng=64 loses to the GPU in all three windows (1.9x) and ng=32 wins
+            // two of three (2,477/2,787, 2,427/2,866, 3,797/2,839). At ng=16 it wins all three by 2.3x,
+            // at ng=8 by 2.3x and at ng<=4 by 6-14x. Rows from ng=17 to 128 keep the route they have now.
+            if (any_priv) {
+                eff = BM_GAME_GPU;
+            } else if (ng <= 16u ||
+                       (uint64_t)ng * m * n * params->n_iters < 524288ull) {
                 eff = BM_GAME_CPU;
             } else {
                 eff = BM_GAME_HETERO;

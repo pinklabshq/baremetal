@@ -957,6 +957,57 @@ static void test_hw_parity_all_tiers(id<MTLDevice> dev, id<MTLCommandQueue> q)
                 free(cx); free(cy); free(cd);
             }
         }
+
+        // The AUTO route itself. The GPU arm runs two games per threadgroup of 16 lanes, so a call with few
+        // games leaves the device idle: AUTO keeps 16 games and fewer on the CPU (no command buffer at all,
+        // gpu_ns == 0) and splits the batch across both engines from 17 games up, which is where the CPU
+        // arm's lead stops surviving a loaded machine.
+        {
+            const uint32_t r_ng[5] = {1u, 16u, 32u, 256u, 4096u};
+            const uint32_t r_it[5] = {8192u, 512u, 512u, 512u, 32u};
+            const int r_arm[5] = {0, 0, 3, 2, 2}; // 0 CPU, 1 GPU, 2 HETERO split, 3 any GPU work
+            for (int ri = 0; ri < 5; ri++) {
+                const uint32_t ng = r_ng[ri], m = 8u, n = 8u, it = r_it[ri];
+                bm_game_zerosum_params pm = bm_game_zerosum_params_default(ng, m, n, it);
+                id<MTLBuffer> ba = alloc_shared(dev, ng * m * n * 4u);
+                id<MTLBuffer> bx = alloc_shared(dev, ng * m * 4u);
+                id<MTLBuffer> by = alloc_shared(dev, ng * n * 4u);
+                float *ap = (float *)ba.contents;
+                for (uint32_t i = 0u; i < ng * m * n; i++) ap[i] = 2.0f * rand_u(&rng) - 1.0f;
+                float *cx = (float *)malloc(ng * m * 4u);
+                float *cy = (float *)malloc(ng * n * 4u);
+                bm_game_info ci, ai;
+                CHECK(bm_cpu_game_zerosum_f32(ap, cx, cy, NULL, &pm, &ci) == BM_OK);
+                bm_game_buf no_diag = {NULL, 0u};
+                // The HETERO arm's first call for a shape picks the split, so judge the route on a
+                // second call with the split already chosen.
+                CHECK(bm_gpu_game_zerosum_f32(g_auto, mk_buf(ba, 0), mk_buf(bx, 0), mk_buf(by, 0),
+                                              no_diag, &pm, &ai) == BM_OK);
+                memset(&ai, 0, sizeof ai);
+                CHECK(bm_gpu_game_zerosum_f32(g_auto, mk_buf(ba, 0), mk_buf(bx, 0), mk_buf(by, 0),
+                                              no_diag, &pm, &ai) == BM_OK);
+                if (r_arm[ri] == 1) {
+                    CHECK(ai.gpu_ns > 0.0);
+                    CHECK(ai.gpu_items == ng && ai.cpu_items == 0u);
+                } else if (r_arm[ri] == 2) {
+                    CHECK(ai.gpu_ns > 0.0);
+                    CHECK(ai.gpu_items > 0u && ai.gpu_items < ng && ai.cpu_items > 0u);
+                } else if (r_arm[ri] == 3) {
+                    CHECK(ai.gpu_ns > 0.0);
+                } else {
+                    CHECK(ai.gpu_ns == 0.0);
+                    CHECK(ai.gpu_items == 0u && ai.cpu_items == ng);
+                }
+                if (r_arm[ri] == 0) {
+                    CHECK(memcmp(cx, bx.contents, ng * m * 4u) == 0);
+                    CHECK(memcmp(cy, by.contents, ng * n * 4u) == 0);
+                } else {
+                    CHECK(max_abs_diff(cx, (float *)bx.contents, ng * m) < 1.0e-5);
+                    CHECK(max_abs_diff(cy, (float *)by.contents, ng * n) < 1.0e-5);
+                }
+                free(cx); free(cy);
+            }
+        }
     }
 
     // Pillar 2: CFR+ & DCFR on Kuhn Poker (55 nodes -> solve_128) & 255-node tree (solve_512)
