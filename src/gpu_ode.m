@@ -208,6 +208,9 @@ typedef struct gpu_ode_adj_p {
     float t1;
     float dt;
     uint32_t n_loss_tgs;
+    uint32_t d_pad;
+    uint32_t h_pad;
+    uint32_t w2_off;
 } gpu_ode_adj_p;
 
 typedef struct gpu_ode_adj_stage_p {
@@ -305,6 +308,7 @@ static NSString *ode_metal_source_part1(void)
         "    uint hidden_dim; uint n_steps; uint scheme; uint has_dz0;\n"
         "    uint n_tgs; uint n_params; uint has_loss; uint has_sum;\n"
         "    float t0; float t1; float dt; uint n_loss_tgs;\n"
+        "    uint d_pad; uint h_pad; uint w2_off;\n"
         "};\n"
         "struct AdjStageP {\n"
         "    uint b_start; uint chunk_b; uint total_batch; uint dim;\n"
@@ -2249,12 +2253,33 @@ static NSString *ode_metal_source_part3(void)
     return @
         "\n"
         "// ---- Pillar 3: Spill-Free Named-Scalar 4x4-MMA 1-Dispatch O(1)-Memory Neural-ODE Adjoint Kernels ----\n"
+        "// Same as ode_ld_p4 but lanes past *avail* read as zero, so a vector whose\n"
+        "// length is not a multiple of 4 stays inside its own row.\n"
+        "static inline float4 ode_ld_p4m(device const float *p, ulong off, uint avail) {\n"
+        "    float4 v = float4(0.0f);\n"
+        "    if (avail > 0u) v.x = p[off];\n"
+        "    if (avail > 1u) v.y = p[off + 1ul];\n"
+        "    if (avail > 2u) v.z = p[off + 2ul];\n"
+        "    if (avail > 3u) v.w = p[off + 3ul];\n"
+        "    return v;\n"
+        "}\n"
         "static inline float4 ode_ld_p4(device const float *p, ulong off) {\n"
         "    packed_float4 v = *(device const packed_float4 *)(p + off);\n"
         "    return float4(v.x, v.y, v.z, v.w);\n"
         "}\n"
         "static inline void ode_st_p4(device float *p, ulong off, float4 v) {\n"
         "    *(device packed_float4 *)(p + off) = packed_float4(v.x, v.y, v.z, v.w);\n"
+        "}\n"
+        "// Same as ode_st_p4 but writes only the first *avail* lanes, so a vector\n"
+        "// shorter than 4 does not spill into the next row.\n"
+        "static inline void ode_st_p4m(device float *p, ulong off, float4 v, uint avail) {\n"
+        "    if (avail >= 4u) {\n"
+        "        *(device packed_float4 *)(p + off) = packed_float4(v.x, v.y, v.z, v.w);\n"
+        "        return;\n"
+        "    }\n"
+        "    if (avail > 0u) p[off] = v.x;\n"
+        "    if (avail > 1u) p[off + 1ul] = v.y;\n"
+        "    if (avail > 2u) p[off + 2ul] = v.z;\n"
         "}\n"
         "#define S44_DECL(P) \\\n"
         "    simdgroup_float8x8 P##00(0.0f), P##01(0.0f), P##02(0.0f), P##03(0.0f); \\\n"
@@ -2468,7 +2493,7 @@ static NSString *ode_metal_source_part3(void)
         "    device const float *w_buf [[buffer(2)]], device float *z1_buf [[buffer(3)]],\n"
         "    device float *dz0_buf [[buffer(4)]], device float2 *part_dw [[buffer(5)]],\n"
         "    device float2 *part_loss [[buffer(6)]], device atomic_uint *err_buf [[buffer(7)]],\n"
-        "    constant AdjP &P [[buffer(8)]],\n"
+        "    constant AdjP &P [[buffer(8)]], device const float *wp_buf [[buffer(10)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],\n"
         "    uint sgid [[simdgroup_index_in_threadgroup]], uint sgl [[thread_index_in_simdgroup]]) {\n"
         "    threadgroup float4 tg_vec[1024];\n"
@@ -2478,11 +2503,12 @@ static NSString *ode_metal_source_part3(void)
         "    const uint D = P.dim, H = P.hidden_dim, N = P.n_steps, np = P.n_params;\n"
         "    const float dt = P.dt, h_bwd = -dt;\n"
         "    const float inv_bd = 1.0f / (float(P.total_batch) * float(D));\n"
-        "    device const float *w1 = w_buf;\n"
-        "    device const float *wt = w1 + ulong(H) * D;\n"
+        "    const uint DP = P.d_pad, HP = P.h_pad;\n"
+        "    device const float *w1 = wp_buf;\n"
+        "    device const float *w2 = wp_buf + ulong(P.w2_off);\n"
+        "    device const float *wt = w_buf + ulong(H) * D;\n"
         "    device const float *b1 = wt + H;\n"
-        "    device const float *w2 = b1 + H;\n"
-        "    device const float *b2 = w2 + ulong(D) * H;\n"
+        "    device const float *b2 = w_buf + ulong(H) * D + 2ul * ulong(H) + ulong(D) * H;\n"
         "    device float2 *my_dw = part_dw + ulong(tgid) * ulong(np);\n"
         "    device float2 *dw1 = my_dw;\n"
         "    device float2 *dwt = dw1 + ulong(H) * D;\n"
@@ -2502,9 +2528,10 @@ static NSString *ode_metal_source_part3(void)
         "    float2 loss_acc = float2(0.0f, 0.0f);\n"
         "    const uint m0 = lid >> 4, m1 = m0 + 16u, c0 = (lid & 15u) * 4u;\n"
         "    const bool in_d = (c0 < D), in_h = (c0 < H);\n"
-        "    const float4 b2_v = in_d ? ode_ld_p4(b2, c0) : float4(0.0f);\n"
-        "    const float4 wt_v = in_h ? ode_ld_p4(wt, c0) : float4(0.0f);\n"
-        "    const float4 b1_v = in_h ? ode_ld_p4(b1, c0) : float4(0.0f);\n"
+        "    const uint a_d = (c0 < D) ? (D - c0) : 0u, a_h = (c0 < H) ? (H - c0) : 0u;\n"
+        "    const float4 b2_v = in_d ? ode_ld_p4m(b2, c0, a_d) : float4(0.0f);\n"
+        "    const float4 wt_v = in_h ? ode_ld_p4m(wt, c0, a_h) : float4(0.0f);\n"
+        "    const float4 b1_v = in_h ? ode_ld_p4m(b1, c0, a_h) : float4(0.0f);\n"
         "    const uint dw_m = (sgid >> 2) * 32u, dw_n = (sgid & 3u) * 16u;\n"
         "    const uint n_tiles = (P.b_count + 31u) / 32u;\n"
         "    const uint n_stg = (P.scheme == 0u) ? 4u : 2u;\n"
@@ -2515,15 +2542,15 @@ static NSString *ode_metal_source_part3(void)
         "        float4 zc0 = float4(0.0f), zc1 = float4(0.0f);\n"
         "        if (in_d && vm0) {\n"
         "            ulong go = ulong(b0 + m0) * D + c0;\n"
-        "            zc0 = ode_ld_p4(z0_buf, go);\n"
-        "            float4 tv = ode_ld_p4(tgt_buf, go);\n"
+        "            zc0 = ode_ld_p4m(z0_buf, go, a_d);\n"
+        "            float4 tv = ode_ld_p4m(tgt_buf, go, a_d);\n"
         "            if (!all(isfinite(zc0)) || !all(isfinite(tv))) record_err(err_buf, 1u);\n"
         "            else if (any(fabs(zc0) > ODE_MAX_STATE_VAL) || any(fabs(tv) > ODE_MAX_STATE_VAL)) record_err(err_buf, 2u);\n"
         "        }\n"
         "        if (in_d && vm1) {\n"
         "            ulong go = ulong(b0 + m1) * D + c0;\n"
-        "            zc1 = ode_ld_p4(z0_buf, go);\n"
-        "            float4 tv = ode_ld_p4(tgt_buf, go);\n"
+        "            zc1 = ode_ld_p4m(z0_buf, go, a_d);\n"
+        "            float4 tv = ode_ld_p4m(tgt_buf, go, a_d);\n"
         "            if (!all(isfinite(zc1)) || !all(isfinite(tv))) record_err(err_buf, 1u);\n"
         "            else if (any(fabs(zc1) > ODE_MAX_STATE_VAL) || any(fabs(tv) > ODE_MAX_STATE_VAL)) record_err(err_buf, 2u);\n"
         "        }\n"
@@ -2541,7 +2568,7 @@ static NSString *ode_metal_source_part3(void)
         "                *(threadgroup float4 *)(tg_0 + m0 * 64u + c0) = in_d ? z0s : float4(0.0f);\n"
         "                *(threadgroup float4 *)(tg_0 + m1 * 64u + c0) = in_d ? z1s : float4(0.0f);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                sgm_mm_2x2_nt<64u, 2u>(tg_0, w1, tg_1, D, H, sgid);\n"
+        "                sgm_mm_2x2_nt<64u, 2u>(tg_0, w1, tg_1, DP, HP, sgid);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                if (in_h) {\n"
         "                    float4 tb = fma(wt_v, t_s, b1_v);\n"
@@ -2551,7 +2578,7 @@ static NSString *ode_metal_source_part3(void)
         "                    *(threadgroup float4 *)(tg_1 + m1 * 64u + c0) = float4(ode_tanh(h1.x), ode_tanh(h1.y), ode_tanh(h1.z), ode_tanh(h1.w));\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                sgm_mm_2x2_nt<64u, 2u>(tg_1, w2, tg_0, H, D, sgid);\n"
+        "                sgm_mm_2x2_nt<64u, 2u>(tg_1, w2, tg_0, HP, DP, sgid);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                if (in_d) {\n"
         "                    fp0 = *(threadgroup const float4 *)(tg_0 + m0 * 64u + c0) + b2_v;\n"
@@ -2567,8 +2594,8 @@ static NSString *ode_metal_source_part3(void)
         "            if (!all(isfinite(zc0))) record_err(err_buf, 1u);\n"
         "            else if (any(fabs(zc0) > ODE_MAX_STATE_VAL)) record_err(err_buf, 2u);\n"
         "            ulong go = ulong(b0 + m0) * D + c0;\n"
-        "            ode_st_p4(z1_buf, go, zc0);\n"
-        "            float4 diff = zc0 - ode_ld_p4(tgt_buf, go);\n"
+        "            ode_st_p4m(z1_buf, go, zc0, a_d);\n"
+        "            float4 diff = zc0 - ode_ld_p4m(tgt_buf, go, a_d);\n"
         "            ac0 = diff * inv_bd;\n"
         "            for (uint u = 0u; u < 4u; u++) loss_acc = df_two_sum(loss_acc, float2(0.5f * diff[u] * diff[u], 0.0f));\n"
         "        }\n"
@@ -2576,8 +2603,8 @@ static NSString *ode_metal_source_part3(void)
         "            if (!all(isfinite(zc1))) record_err(err_buf, 1u);\n"
         "            else if (any(fabs(zc1) > ODE_MAX_STATE_VAL)) record_err(err_buf, 2u);\n"
         "            ulong go = ulong(b0 + m1) * D + c0;\n"
-        "            ode_st_p4(z1_buf, go, zc1);\n"
-        "            float4 diff = zc1 - ode_ld_p4(tgt_buf, go);\n"
+        "            ode_st_p4m(z1_buf, go, zc1, a_d);\n"
+        "            float4 diff = zc1 - ode_ld_p4m(tgt_buf, go, a_d);\n"
         "            ac1 = diff * inv_bd;\n"
         "            for (uint u = 0u; u < 4u; u++) loss_acc = df_two_sum(loss_acc, float2(0.5f * diff[u] * diff[u], 0.0f));\n"
         "        }\n"
@@ -2602,7 +2629,7 @@ static NSString *ode_metal_source_part3(void)
         "                *(threadgroup float4 *)(tg_0 + m0 * 64u + c0) = (in_d && vm0) ? zs0 : float4(0.0f);\n"
         "                *(threadgroup float4 *)(tg_0 + m1 * 64u + c0) = (in_d && vm1) ? zs1 : float4(0.0f);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                sgm_mm_2x2_nt<64u, 2u>(tg_0, w1, tg_1, D, H, sgid);\n"
+        "                sgm_mm_2x2_nt<64u, 2u>(tg_0, w1, tg_1, DP, HP, sgid);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                if (in_h) {\n"
         "                    float4 tb = fma(wt_v, t_s, b1_v);\n"
@@ -2612,7 +2639,7 @@ static NSString *ode_metal_source_part3(void)
         "                    *(threadgroup float4 *)(tg_1 + m1 * 64u + c0) = vm1 ? float4(ode_tanh(h1.x), ode_tanh(h1.y), ode_tanh(h1.z), ode_tanh(h1.w)) : float4(0.0f);\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                sgm_mm_2x2_nt<64u, 2u>(tg_1, w2, tg_0, H, D, sgid);\n"
+        "                sgm_mm_2x2_nt<64u, 2u>(tg_1, w2, tg_0, HP, DP, sgid);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                if (in_d) {\n"
         "                    fp0 = *(threadgroup const float4 *)(tg_0 + m0 * 64u + c0) + b2_v;\n"
@@ -2640,14 +2667,14 @@ static NSString *ode_metal_source_part3(void)
         "                    }\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                sgm_mm_2x2_nn<64u, 2u>(tg_0, w2, tg_1, D, H, sgid);\n"
+        "                sgm_mm_2x2_nn<64u, 2u>(tg_0, w2, tg_1, DP, HP, sgid);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                if (in_h) {\n"
         "                    *(threadgroup float4 *)(tg_1 + m0 * 64u + c0) = *(threadgroup const float4 *)(tg_1 + m0 * 64u + c0) * dh0;\n"
         "                    *(threadgroup float4 *)(tg_1 + m1 * 64u + c0) = *(threadgroup const float4 *)(tg_1 + m1 * 64u + c0) * dh1;\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                sgm_mm_2x2_nn<64u, 2u>(tg_1, w1, tg_0, H, D, sgid);\n"
+        "                sgm_mm_2x2_nn<64u, 2u>(tg_1, w1, tg_0, HP, DP, sgid);\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                if (in_d) {\n"
         "                    ap0 = -(*(threadgroup const float4 *)(tg_0 + m0 * 64u + c0));\n"
@@ -2673,11 +2700,11 @@ static NSString *ode_metal_source_part3(void)
         "        }\n"
         "        if (in_d && vm0) {\n"
         "            if (!all(isfinite(ac0))) record_err(err_buf, 1u);\n"
-        "            if (P.has_dz0) ode_st_p4(dz0_buf, ulong(b0 + m0) * D + c0, ac0);\n"
+        "            if (P.has_dz0) ode_st_p4m(dz0_buf, ulong(b0 + m0) * D + c0, ac0, a_d);\n"
         "        }\n"
         "        if (in_d && vm1) {\n"
         "            if (!all(isfinite(ac1))) record_err(err_buf, 1u);\n"
-        "            if (P.has_dz0) ode_st_p4(dz0_buf, ulong(b0 + m1) * D + c0, ac1);\n"
+        "            if (P.has_dz0) ode_st_p4m(dz0_buf, ulong(b0 + m1) * D + c0, ac1, a_d);\n"
         "        }\n"
         "    }\n"
         "    const float base_w = (P.scheme == 0u) ? (dt / 6.0f) : dt;\n"
@@ -2725,6 +2752,24 @@ static NSString *ode_metal_source_part3(void)
         "        float2 tot = float2(0.0f, 0.0f);\n"
         "        for (uint q = 0u; q < 8u; q++) tot = df_two_sum(tot, tg_l[q]);\n"
         "        part_loss[tgid] = tot;\n"
+        "    }\n"
+        "}\n"
+        "// Zero-padded copies of w1 ([H][D]) and w2 ([D][H]) with row lengths rounded up\n"
+        "// to a multiple of 8, so the 8x8 simdgroup loads in sgm64 never cross a row. The\n"
+        "// pad lanes are zeros and contribute exactly 0.0f to every accumulation.\n"
+        "kernel void ode_adjoint_padw_f32(device const float *w_buf [[buffer(0)]],\n"
+        "    device float *wp_buf [[buffer(1)]], constant AdjP &P [[buffer(2)]],\n"
+        "    uint gid [[thread_position_in_grid]]) {\n"
+        "    const uint D = P.dim, H = P.hidden_dim, DP = P.d_pad, HP = P.h_pad;\n"
+        "    const uint n1 = HP * DP, n2 = DP * HP;\n"
+        "    const ulong w2_off = ulong(H) * D + 2ul * ulong(H);\n"
+        "    for (uint i = gid; i < n1; i += 256u) {\n"
+        "        const uint r = i / DP, c = i - r * DP;\n"
+        "        wp_buf[i] = (r < H && c < D) ? w_buf[ulong(r) * D + c] : 0.0f;\n"
+        "    }\n"
+        "    for (uint i = gid; i < n2; i += 256u) {\n"
+        "        const uint r = i / HP, c = i - r * HP;\n"
+        "        wp_buf[n1 + i] = (r < D && c < H) ? w_buf[w2_off + ulong(r) * H + c] : 0.0f;\n"
         "    }\n"
         "}\n"
         "// D,H <= 128 (multiple of 8): BM=32, NT=128 (4 SGs, 1x4), ALL 8 GEMMs are 4x4 (32x32) MMA, ~56 regs/thread!\n"
@@ -4398,6 +4443,7 @@ typedef struct ode_gpu_cache {
     id<MTLComputePipelineState> stiff_sg16;
     id<MTLComputePipelineState> stiff_sg32;
     id<MTLComputePipelineState> adj_sgm64;
+    id<MTLComputePipelineState> adj_padw;
     id<MTLComputePipelineState> adj_sgm128;
     id<MTLComputePipelineState> adj_mm_z2h;
     id<MTLComputePipelineState> adj_mm_h2fz;
@@ -4434,6 +4480,7 @@ static void clear_ode_cache(ode_gpu_cache *n)
     n->stiff_sg16 = nil;
     n->stiff_sg32 = nil;
     n->adj_sgm64 = nil;
+    n->adj_padw = nil;
     n->adj_sgm128 = nil;
     n->adj_mm_z2h = nil;
     n->adj_mm_h2fz = nil;
@@ -4521,6 +4568,7 @@ static ode_gpu_cache *get_ode_gpu_cache(id<MTLDevice> dev, char *msg,
     n->stiff_sg16 = make_pso(dev, lib, @"ode_stiff_sg16_f32", msg, msz);
     n->stiff_sg32 = make_pso(dev, lib, @"ode_stiff_sg32_f32", msg, msz);
     n->adj_sgm64 = make_pso(dev, lib, @"ode_adjoint_sgm64_f32", msg, msz);
+    n->adj_padw = make_pso(dev, lib, @"ode_adjoint_padw_f32", msg, msz);
     n->adj_sgm128 = make_pso(dev, lib, @"ode_adjoint_sgm128_f32", msg, msz);
     n->adj_mm_z2h = make_pso(dev, lib, @"ode_adj_mm_z2h_f32", msg, msz);
     n->adj_mm_h2fz = make_pso(dev, lib, @"ode_adj_mm_h2fz_f32", msg, msz);
@@ -4541,7 +4589,8 @@ static ode_gpu_cache *get_ode_gpu_cache(id<MTLDevice> dev, char *msg,
                     n->stiff_rob != nil && n->stiff_small != nil &&
                     n->stiff_d16 != nil && n->stiff_d32 != nil &&
                     n->stiff_sg16 != nil && n->stiff_sg32 != nil &&
-                    n->adj_sgm64 != nil && n->adj_sgm128 != nil &&
+                    n->adj_sgm64 != nil && n->adj_padw != nil &&
+                    n->adj_sgm128 != nil &&
                     n->adj_mm_z2h != nil && n->adj_mm_h2fz != nil &&
                     n->adj_mm_a2du != nil && n->adj_mm_du2fa != nil &&
                     n->adj_mm_dw != nil && n->adj_f128_fwd != nil &&
@@ -4571,7 +4620,8 @@ enum {
     ODE_SC_PRIV_PART2 = 3, // adjoint part_loss OR sde part_dxdx
     ODE_SC_PRIV_SINK = 4,  // private writable sink when optional output is nil
     ODE_SC_PRIV_WORK = 5,  // O(1)-in-N_steps L2-hot adjoint working activations
-    ODE_SC_PRIV_COUNT = 6
+    ODE_SC_PRIV_PADW = 6,  // 8-aligned copies of the adjoint's w1 and w2
+    ODE_SC_PRIV_COUNT = 7
 };
 
 enum {
@@ -5542,7 +5592,10 @@ static bm_status encode_adjoint_sc(
                             params->t0,
                             params->t1,
                             dt,
-                            max_loss_tgs};
+                            max_loss_tgs,
+                            D,
+                            H,
+                            0u};
         const uint32_t red_tg = 64u;
         [enc setComputePipelineState:c->adj_reduce];
         [enc setBuffer:part1 offset:0u atIndex:0u];
@@ -5563,9 +5616,18 @@ static bm_status encode_adjoint_sc(
         return BM_OK;
     }
 
+    // The 8x8 simdgroup tiles in sgm64 load 8 columns of a weight row at a time, so the
+    // row length has to be a multiple of 8. Rather than restrict the kernel to shapes
+    // that already are, round dim and hidden_dim up and hand it zero-padded copies of w1
+    // and w2 (ode_adjoint_padw_f32); the pad lanes contribute exactly 0.0f. When both are
+    // already multiples of 8 the host binds w_buf straight in, so those shapes take the
+    // same code path, byte for byte, that they took before.
+    const uint32_t DP = (D + 7u) & ~7u;
+    const uint32_t HP = (H + 7u) & ~7u;
+    const int need_pad = (DP != D || HP != H) ? 1 : 0;
     const int use_sgm64 =
-        ((D & 7u) == 0u && (H & 7u) == 0u && D <= 64u && H <= 64u &&
-         check_tg_fit(c->adj_sgm64, 256u));
+        (D <= 64u && H <= 64u && check_tg_fit(c->adj_sgm64, 256u) &&
+         (!need_pad || check_tg_fit(c->adj_padw, 256u)));
     const int use_sgm128 =
         (!use_sgm64 && (D & 7u) == 0u && (H & 7u) == 0u && D <= 128u &&
          H <= 128u && check_tg_fit(c->adj_sgm128, 128u));
@@ -5576,6 +5638,11 @@ static bm_status encode_adjoint_sc(
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(pso, tg) ||
         !check_tg_fit(c->adj_reduce, red_tg)) {
         return BM_ERR_UNSUPPORTED;
+    }
+    if (use_sgm64 && need_pad &&
+        !ensure_priv(sc, eng->dev, ODE_SC_PRIV_PADW,
+                     2u * (size_t)HP * (size_t)DP * sizeof(float))) {
+        return BM_ERR_MEMORY;
     }
 
     uint32_t n_tgs = 1u;
@@ -5619,11 +5686,24 @@ static bm_status encode_adjoint_sc(
         params->t0,
         params->t1,
         (params->t1 - params->t0) / (float)params->n_steps,
-        0u};
+        0u,
+        DP,
+        HP,
+        (uint32_t)(need_pad ? (size_t)HP * DP : (size_t)H * D + 2u * (size_t)H)};
     id<MTLBuffer> sink = sc->_priv[ODE_SC_PRIV_SINK];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_ERR], 1u);
+    if (use_sgm64 && need_pad) {
+        [enc setComputePipelineState:c->adj_padw];
+        [enc setBuffer:w_buf offset:w_off atIndex:0u];
+        [enc setBuffer:sc->_priv[ODE_SC_PRIV_PADW] offset:0u atIndex:1u];
+        [enc setBytes:&ap length:sizeof ap atIndex:2u];
+        const uint32_t pad_n = 2u * HP * DP;
+        [enc dispatchThreadgroups:MTLSizeMake((pad_n + 255u) / 256u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
 
     [enc setComputePipelineState:pso];
     [enc setBuffer:z0_buf offset:z0_off atIndex:0u];
@@ -5641,6 +5721,11 @@ static bm_status encode_adjoint_sc(
         [enc setBytes:&ap length:sizeof ap atIndex:9u];
     } else {
         [enc setBytes:&ap length:sizeof ap atIndex:8u];
+    }
+    if (use_sgm64) {
+        [enc setBuffer:(need_pad ? sc->_priv[ODE_SC_PRIV_PADW] : w_buf)
+                offset:(need_pad ? 0u : w_off)
+               atIndex:10u];
     }
     if (use_sgm64 || use_sgm128) {
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)

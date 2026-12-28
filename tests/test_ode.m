@@ -2086,16 +2086,21 @@ static int test_hw_all_kernels_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
 
-    // 3. Adjoint: adj_gen (D=13, H=19), adj_sgm64 (D=64, H=64),
-    //    adj_sgm128 square (D=128, H=128) & non-square (D=96, H=72)
+    // 3. Adjoint: adj_sgm64 padded (D=13, H=19 and the unaligned shapes below),
+    //    adj_sgm64 (D=64, H=64), adj_sgm128 square (D=128, H=128) &
+    //    non-square (D=96, H=72).
     {
-        uint32_t cfgs[4][3] = {
+        uint32_t cfgs[8][3] = {
             {17u, 13u, 19u},
+            {17u, 5u, 6u},
+            {17u, 6u, 13u},
+            {17u, 20u, 26u},
+            {17u, 26u, 30u},
             {33u, 64u, 64u},
             {19u, 128u, 128u},
             {33u, 96u, 72u},
         };
-        for (int ci = 0; ci < 4; ci++) {
+        for (int ci = 0; ci < 8; ci++) {
             uint32_t B = cfgs[ci][0], D = cfgs[ci][1], H = cfgs[ci][2];
             size_t nw = bm_ode_mlp_weight_count(D, H);
             float *z0 = (float *)malloc(B * D * sizeof(float));
