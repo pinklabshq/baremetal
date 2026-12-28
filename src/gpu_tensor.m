@@ -2794,11 +2794,18 @@ static bm_status wait_event_spin(bm_gpu_tensor *eng, uint64_t sig)
 
 static bm_status commit_and_wait_locked(bm_gpu_tensor *eng,
                                         id<MTLCommandBuffer> cb,
-                                        int force_wait_ts, double *gpu_ns_out)
+                                        int force_wait_ts, double *gpu_ns_out,
+                                        int release_lock)
 {
     if (force_wait_ts || gpu_ns_out != NULL) {
         [cb commit];
+        if (release_lock) {
+            pthread_mutex_unlock(&eng->lock);
+        }
         [cb waitUntilCompleted];
+        if (release_lock) {
+            pthread_mutex_lock(&eng->lock);
+        }
         if (cb.status != MTLCommandBufferStatusCompleted) {
             return BM_ERR_GPU;
         }
@@ -2812,7 +2819,13 @@ static bm_status commit_and_wait_locked(bm_gpu_tensor *eng,
     const uint64_t sig = ++eng->signal;
     [cb encodeSignalEvent:eng->event value:sig];
     [cb commit];
+    if (release_lock) {
+        pthread_mutex_unlock(&eng->lock);
+    }
     bm_status st = wait_event_spin(eng, sig);
+    if (release_lock) {
+        pthread_mutex_lock(&eng->lock);
+    }
     if (st == BM_OK && cb.status == MTLCommandBufferStatusError) {
         return BM_ERR_GPU;
     }
@@ -4632,7 +4645,7 @@ static bm_status gpu_permute_blocking(bm_gpu_tensor *eng,
         }
         st = encode_permute_on_cb(eng, cb, &pl, dt, in_buf, 0u, out_buf, 0u);
         if (st == BM_OK) {
-            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out);
+            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out, 1);
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
@@ -4889,7 +4902,7 @@ static bm_status gpu_bmm_blocking(bm_gpu_tensor *eng,
         st = encode_bmm_on_cb(eng, cb, desc, dt, 0u, desc->batch, 0u, desc->m,
                               0u, a_buf, 0u, b_buf, 0u, c_buf, 0u);
         if (st == BM_OK) {
-            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out);
+            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out, 1);
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
@@ -5011,7 +5024,7 @@ bm_status bm_gpu_tensor_contract_f32(bm_gpu_tensor *eng,
         st = encode_contract_f32_on_cb(eng, cb, eng->sync_scratch, desc, &pl,
                                        a_buf, 0u, b_buf, 0u, c_buf, 0u);
         if (st == BM_OK) {
-            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out);
+            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out, 0);
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
@@ -5243,7 +5256,7 @@ bm_status bm_gpu_tensor_ttm_f32(bm_gpu_tensor *eng,
         st = encode_ttm_f32_on_cb(eng, cb, desc, 0u, (uint32_t)outer, x_buf, 0u,
                                   u_buf, 0u, y_buf, 0u);
         if (st == BM_OK) {
-            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out);
+            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out, 1);
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
@@ -5417,7 +5430,7 @@ bm_status bm_gpu_tensor_mttkrp_f32(bm_gpu_tensor *eng,
                                      out_rows, x_buf, 0u, f1_buf, 0u, f2_buf,
                                      0u, out_buf, 0u);
         if (st == BM_OK) {
-            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out);
+            st = commit_and_wait_locked(eng, cb, 0, gpu_ns_out, 0);
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
