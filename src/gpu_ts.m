@@ -6350,8 +6350,24 @@ bm_status bm_gpu_ts_pelt_f32(bm_gpu_ts *ctx, bm_ts_buf series, bm_ts_buf cp_out,
 
         bm_ts_mode eff = ctx->mode;
         if (eff == BM_TS_AUTO) {
-            if (has_priv) eff = BM_TS_GPU;
-            else eff = ((uint64_t)B * N >= 65536ull && B >= 16u) ? BM_TS_GPU : BM_TS_CPU;
+            if (has_priv) {
+                eff = BM_TS_GPU;
+            } else {
+                // The GPU arm costs B*N^2 (one threadgroup per series, dense DP) and the CPU arm costs B*N
+                // with exact pruning, so the GPU only pays where it is busy enough to amortise the dense
+                // DP. One threadgroup per series leaves it idle when the batch is small and the series are
+                // long, and that is the only band the CPU keeps: measured with twelve spinners in three
+                // windows, B=16,N=4096 wins all six windows over two takes by 1.4-3.2x, B=16,N=8192 by
+                // 2.5-3.0x, B=24,N=3072 and B=20,N=3072 by 1.2-3.1x. The band stops at 24 series because
+                // at B=32 the arms are inside each other's spread: B=32,N=3072 wins 3-5%, B=32,N=3500
+                // loses two windows of three, so those rows stay on the GPU. Below the band the GPU wins
+                // outright: B=64,N=4096 by 1.3-1.6x, B=64,N=2048 and B=128,N=1024 by more, and B=32,N=2048
+                // ties. Every row here is a strict subset of what the old cut gave the GPU and every row
+                // outside the band keeps the route it already had.
+                const int main_gpu = (B >= 16u && (uint64_t)B * N >= 65536ull);
+                const int keep_cpu = (B <= 24u && N >= 3072u && params->penalty < 1000.0f);
+                eff = (main_gpu && !keep_cpu) ? BM_TS_GPU : BM_TS_CPU;
+            }
         }
         if (eff == BM_TS_CPU) {
             return bm_cpu_ts_pelt_f32((const float *)shared_ptr(series),
