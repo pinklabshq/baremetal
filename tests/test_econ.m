@@ -2972,6 +2972,97 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q,
     }
 }
 
+// AUTO route for dsge_qz: below ECON_DSGE_GPU_MIN_WORK of per-call work the
+// call must not touch the GPU (gpu_ns stays 0.0) and must return the CPU
+// engine's own bytes; at 128 models and up the HETERO arm still owns the row.
+// Route, not timing.
+static void test_hw_dsge_auto_route(id<MTLDevice> dev, bm_gpu_econ *ctx_auto)
+{
+    // one model of work in the cut's units, for the shapes below
+    const struct {
+        uint32_t B, N, H;
+        int expect_cpu;
+    } cases[] = {
+        {64u, 6u, 20u, 1},   // 13,824 work: was the GPU arm, now the CPU
+        {96u, 16u, 20u, 1},  // 393,216 work: was the GPU arm, now the CPU
+        {64u, 32u, 20u, 1},  // 2,097,152 work: was the GPU arm, now the CPU
+        {128u, 6u, 20u, 0},  // 27,648 work: HETERO, unchanged
+        {256u, 8u, 20u, 0},  // 131,072 work: HETERO, unchanged
+    };
+    const size_t n_cases = sizeof cases / sizeof cases[0];
+    for (size_t ci = 0u; ci < n_cases; ci++) {
+        const uint32_t B = cases[ci].B, N = cases[ci].N, H = cases[ci].H;
+        const size_t n2 = (size_t)N * N, bn2 = (size_t)B * n2;
+        const size_t bnns = (size_t)B * N * 3u;
+        const size_t irf_n = (size_t)B * H * N * 3u;
+        float *A = (float *)calloc(bn2, 4u);
+        float *Bm = (float *)calloc(bn2, 4u);
+        float *C = (float *)malloc(bnns * 4u);
+        for (size_t i = 0u; i < B; i++) {
+            for (uint32_t j = 0u; j < N; j++) {
+                A[i * n2 + (size_t)j * N + j] = 1.0f;
+                Bm[i * n2 + (size_t)j * N + j] = 0.9f;
+            }
+        }
+        for (size_t i = 0u; i < bnns; i++) C[i] = 1.0f;
+
+        id<MTLBuffer> ba = make_sh(dev, A, bn2 * 4u);
+        id<MTLBuffer> bb = make_sh(dev, Bm, bn2 * 4u);
+        id<MTLBuffer> bc = make_sh(dev, C, bnns * 4u);
+        id<MTLBuffer> bp = make_sh(dev, NULL, bn2 * 4u);
+        id<MTLBuffer> bq = make_sh(dev, NULL, bnns * 4u);
+        id<MTLBuffer> bk = make_sh(dev, NULL, (size_t)B * 4u);
+        id<MTLBuffer> birf = make_sh(dev, NULL, irf_n * 4u);
+
+        bm_econ_dsge_qz_params dp = make_dsge_p(B, N, 1u, 3u, H);
+        dp.qz_cutoff = 0.0f;
+        CHECK(bm_econ_dsge_qz_params_check(&dp) == BM_OK,
+              "dsge route B=%u N=%u params", B, N);
+
+        float *p_cpu = (float *)malloc(bn2 * 4u);
+        float *q_cpu = (float *)malloc(bnns * 4u);
+        uint32_t *bk_cpu = (uint32_t *)malloc((size_t)B * 4u);
+        float *irf_cpu = (float *)malloc(irf_n * 4u);
+        CHECK(bm_cpu_econ_dsge_qz_f32(A, Bm, C, p_cpu, q_cpu, bk_cpu, irf_cpu,
+                                      NULL, NULL, &dp, NULL) == BM_OK,
+              "dsge route B=%u N=%u cpu ref", B, N);
+
+        bm_econ_info info;
+        memset(&info, 0, sizeof info);
+        CHECK(bm_gpu_econ_dsge_qz_f32(ctx_auto, ebuf(ba, 0), ebuf(bb, 0),
+                                      ebuf(bc, 0), ebuf(bp, 0), ebuf(bq, 0),
+                                      ebuf(bk, 0), ebuf(birf, 0), enull(),
+                                      enull(), &dp, &info) == BM_OK,
+              "dsge route B=%u N=%u AUTO arm", B, N);
+        if (cases[ci].expect_cpu) {
+            CHECK(info.gpu_ns == 0.0,
+                  "dsge B=%u N=%u AUTO must stay on the CPU (gpu_ns=%.1f)", B,
+                  N, info.gpu_ns);
+            CHECK(info.cpu_items == B,
+                  "dsge B=%u N=%u AUTO cpu_items=%u", B, N, info.cpu_items);
+            CHECK(memcmp(bp.contents, p_cpu, bn2 * 4u) == 0 &&
+                      memcmp(bq.contents, q_cpu, bnns * 4u) == 0 &&
+                      memcmp(bk.contents, bk_cpu, (size_t)B * 4u) == 0 &&
+                      memcmp(birf.contents, irf_cpu, irf_n * 4u) == 0,
+                  "dsge B=%u N=%u AUTO output must be the CPU engine's bytes",
+                  B, N);
+        } else {
+            CHECK(info.gpu_items + info.cpu_items == B,
+                  "dsge B=%u N=%u HETERO items %u+%u != %u", B, N,
+                  info.gpu_items, info.cpu_items, B);
+            CHECK(rel_l2((const float *)bp.contents, p_cpu, bn2) < 1e-5,
+                  "dsge B=%u N=%u HETERO P parity", B, N);
+        }
+        free(A);
+        free(Bm);
+        free(C);
+        free(p_cpu);
+        free(q_cpu);
+        free(bk_cpu);
+        free(irf_cpu);
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -3024,6 +3115,7 @@ static void run_hw_tests(void)
                                        ctx_auto);
         test_hw_single_cb_encode_and_inflight(dev, q, ctx_gpu);
         test_hw_hetero_splits_and_recal(dev, ctx_het);
+        test_hw_dsge_auto_route(dev, ctx_auto);
         test_hw_tsan_stress(dev, q, ctx_gpu, ctx_het);
         test_hw_audit_hardening(dev, q, ctx_gpu, ctx_het);
 

@@ -74,6 +74,11 @@ ECON_HIDDEN bm_status bm_econ_cpu_walras_range(
 #define ECON_HETERO_RATE_ALPHA 0.50
 #define ECON_HETERO_SNAP_RATIO 1.25
 
+// dsge_qz: per-call work, one model = N^3, that the plain GPU arm has to see
+// before AUTO picks it. Twice the largest row measured (N=32, B=1024, 3.4e7),
+// because the CPU arm won every row below it.
+#define ECON_DSGE_GPU_MIN_WORK 67108864ull
+
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) snprintf(msg, sz, "%s", text);
@@ -8085,9 +8090,18 @@ bm_status bm_gpu_econ_dsge_qz_f32(
     uint32_t H = params->irf_horizon;
     size_t n2 = (size_t)N * N;
     if (eff == BM_ECON_AUTO) {
+        // The GPU arm carries a per-call floor of about 250 us, so what it has
+        // to beat is the work in the call, not the model count: one model is
+        // N^3 in the QZ solve plus H*N*ns in the IRF sweep, and H is not a term
+        // (at B=64, N=6 the CPU arm moves 2x across H=0..80 while the floor
+        // does not move at all). The CPU arm won every row measured across
+        // B 1..1024, N 2..32 and H 0..80, up to 3.4e7 work, so the GPU arm now
+        // needs more work than that; above 128 models the HETERO arm claims the
+        // row first, which is why the threshold only bites for B < 128.
+        const uint64_t work = (uint64_t)B * (uint64_t)N * (uint64_t)N * (uint64_t)N;
         if (any_priv) eff = BM_ECON_GPU;
         else if (B >= 128u && N >= 6u) eff = BM_ECON_HETERO;
-        else if (B >= 64u && N >= 6u) eff = BM_ECON_GPU;
+        else if (B >= 64u && N >= 6u && work >= ECON_DSGE_GPU_MIN_WORK) eff = BM_ECON_GPU;
         else eff = BM_ECON_CPU;
     }
 
