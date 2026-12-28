@@ -47,9 +47,30 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_bio_fm_count_range(
 #define BIO_HETERO_RATE_WEIGHT 0.5
 #define BIO_HETERO_SNAP_RATIO 1.35
 #define BIO_HETERO_OH_CAP_NS 2000000ull
-#define BIO_HETERO_HYSTERESIS 0.015
+// Calls that run the split before the two whole-input routes are probed, so
+// the split's own estimator converges exactly as it did before a route could
+// move. Probe calls: 8, 9 CPU alone; 10, 11 GPU alone; 12, 13 the split again.
+#define BIO_HETERO_PROBE_AT 8u
+#define BIO_HETERO_PROBE_END 14u
+// An arm must be this much cheaper than what the split costs now to take the
+// whole input, because the split's overlap is worth more than a straight
+// comparison of whole-input times suggests.
+#define BIO_HETERO_ARM_MARGIN 2.0
+// An arm's two whole-input samples must agree within this factor for the arm to
+// be taken: under contention a pooled CPU arm's cost is bimodal, and a 6x gap
+// between two samples of the same call is one lucky sample, not a measurement.
+#define BIO_HETERO_ARM_REPEAT 2.0
+// Split fraction band, used by the split route only. The band no longer
+// decides the route; it places the split once the split route is chosen.
 #define BIO_HETERO_MIN_FRAC 0.20
 #define BIO_HETERO_MAX_FRAC 0.985
+#define BIO_HETERO_HYSTERESIS 0.015
+// Calls between re-checks of the split while an arm has the call.
+#define BIO_HETERO_SPLIT_TICK 32u
+// Which route a call runs: the CPU alone, the GPU alone, or a split.
+#define BIO_ROUTE_SPLIT 0
+#define BIO_ROUTE_CPU 1
+#define BIO_ROUTE_GPU 2
 #define BIO_MIN_TILE_MARK 1024u
 #define BIO_MIN_TILE_SCAT 4096u
 #define BIO_KMER_TILE 4096u
@@ -2282,6 +2303,20 @@ typedef struct bio_hetero_track {
     double cpu_rate;
     double gpu_launch_ns;
     double gpu_wake_ns;
+    // Whole-input wall of each route: best sample, and the worst of the two.
+    double cpu_alone_ns;
+    double cpu_alone_hi_ns;
+    double gpu_alone_ns;
+    double gpu_alone_hi_ns;
+    // The split's whole-call wall, last three samples.
+    double split_hist[3];
+    uint32_t split_hist_i;
+    uint32_t split_hist_n;
+    // Set when the split's own estimate was pinned at the floor, i.e. when
+    // the clamp is what is holding the GPU share up.
+    int clamped;
+    // BIO_ROUTE_* this call runs.
+    int route;
 } bio_hetero_track;
 
 // Track slots: 0=sw, 1=nw, 2=myers, 3=minimizers, 4=kmer_count, 5=fm_count
@@ -2421,9 +2456,7 @@ static double default_hetero_frac(int kind)
 }
 
 // Strict 128-byte cache-line aligned split with aligned max_g clamp.
-static uint32_t choose_split_aligned(const bm_gpu_bio *eng, int kind,
-                                     uint64_t key, uint32_t total,
-                                     uint32_t step)
+static uint32_t split_count(uint32_t total, uint32_t step, double frac)
 {
     if (step == 0u) step = 1u;
     if (total <= step) return 0u;
@@ -2431,12 +2464,8 @@ static uint32_t choose_split_aligned(const bm_gpu_bio *eng, int kind,
     uint32_t max_g = ((total - step) / step) * step;
     if (max_g < min_g) return 0u;
 
-    double frac = (eng->pinned_split > 0.0f)
-                      ? (double)eng->pinned_split
-                      : ((eng->track[kind].key == key &&
-                          eng->track[kind].gpu_frac > 0.0)
-                             ? eng->track[kind].gpu_frac
-                             : default_hetero_frac(kind));
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
     uint32_t g = (uint32_t)(frac * (double)total + 0.5);
     if (step > 1u) {
         g = ((g + step / 2u) / step) * step;
@@ -2470,31 +2499,119 @@ static void update_latency(double *slot, uint64_t ns)
     }
 }
 
-// Shape-key-aware calibration wait on calls 0..3 for ALL BM_BIO_HETERO ops.
+// Shape-key-aware calibration wait for ALL BM_BIO_HETERO ops: base's first
+// four calls, plus the probe calls when the floor gate is open.
 static inline int want_hetero_cal_wait(const bm_gpu_bio *eng, int kind,
                                        uint64_t key, const double *gpu_ns_out)
 {
     if (gpu_ns_out != NULL) return 1;
-    return eng->pinned_split == 0.0f &&
-           (eng->track[kind].key != key || eng->track[kind].calls < 4u);
+    if (eng->pinned_split > 0.0f) return 0;
+    const bio_hetero_track *tr = &eng->track[kind];
+    if (tr->key != key) return 1;
+    return tr->calls < 4u ||
+           (tr->clamped && tr->calls >= BIO_HETERO_PROBE_AT &&
+            tr->calls < BIO_HETERO_PROBE_END);
+}
+
+static void track_reset(bio_hetero_track *tr, int kind, uint64_t key)
+{
+    tr->key = key;
+    tr->calls = 0u;
+    tr->gpu_rate = 0.0;
+    tr->cpu_rate = 0.0;
+    tr->gpu_frac = default_hetero_frac(kind);
+    tr->cpu_alone_ns = 0.0;
+    tr->cpu_alone_hi_ns = 0.0;
+    tr->gpu_alone_ns = 0.0;
+    tr->gpu_alone_hi_ns = 0.0;
+    tr->split_hist[0] = 0.0;
+    tr->split_hist[1] = 0.0;
+    tr->split_hist[2] = 0.0;
+    tr->split_hist_i = 0u;
+    tr->split_hist_n = 0u;
+    tr->clamped = 0;
+    tr->route = BIO_ROUTE_SPLIT;
+}
+
+static void track_begin(bio_hetero_track *tr, int kind, uint64_t key)
+{
+    if (tr->key != key) track_reset(tr, kind, key);
+    tr->calls++;
+}
+
+// What the split costs now: the median of the last three whole-call samples,
+// so one lucky sample cannot hold an arm out of the call.
+static double split_now_ns(const bio_hetero_track *tr)
+{
+    uint32_t n = tr->split_hist_n;
+    if (n == 0u) return 0.0;
+    if (n == 1u) return tr->split_hist[0];
+    if (n == 2u) {
+        return tr->split_hist[0] < tr->split_hist[1] ? tr->split_hist[0]
+                                                     : tr->split_hist[1];
+    }
+    double a = tr->split_hist[0], b = tr->split_hist[1], c = tr->split_hist[2];
+    if (a > b) { double t = a; a = b; b = t; }
+    if (b > c) b = c;
+    if (a > b) b = a;
+    return b;
+}
+
+// The fastest route is the split unless the winning arm is
+// BIO_HETERO_ARM_MARGIN times cheaper than what the split costs now. The split
+// keeps its own estimator for its fraction, so the two arms only take the
+// whole input when they win by more than overlap is worth.
+static void track_decide(bm_gpu_bio *eng, int kind)
+{
+    bio_hetero_track *tr = &eng->track[kind];
+    if (eng->pinned_split > 0.0f) return;
+    if (tr->cpu_alone_ns <= 0.0 || tr->gpu_alone_ns <= 0.0) return;
+
+    double arm = tr->cpu_alone_ns;
+    double arm_hi = tr->cpu_alone_hi_ns;
+    int route = BIO_ROUTE_CPU;
+    if (tr->gpu_alone_ns < arm) {
+        arm = tr->gpu_alone_ns;
+        arm_hi = tr->gpu_alone_hi_ns;
+        route = BIO_ROUTE_GPU;
+    }
+    if (arm_hi > arm * BIO_HETERO_ARM_REPEAT) {
+        // The two samples of this arm disagree by more than contention can
+        // explain, so the arm was never measured; keep the split.
+        route = BIO_ROUTE_SPLIT;
+    }
+    if (tr->split_hist_n == 0u ||
+        arm * BIO_HETERO_ARM_MARGIN > split_now_ns(tr)) {
+        route = BIO_ROUTE_SPLIT;
+    }
+    tr->route = route;
+}
+
+// Records a whole-input sample of one arm.
+static void record_arm(bm_gpu_bio *eng, int kind, uint64_t key, int route,
+                       uint64_t t0, uint64_t t1)
+{
+    bio_hetero_track *tr = &eng->track[kind];
+    track_begin(tr, kind, key);
+    if (t1 <= t0) return;
+    double ns = (double)(t1 - t0);
+    double *lo = (route == BIO_ROUTE_CPU) ? &tr->cpu_alone_ns : &tr->gpu_alone_ns;
+    double *hi = (route == BIO_ROUTE_CPU) ? &tr->cpu_alone_hi_ns
+                                          : &tr->gpu_alone_hi_ns;
+    if (*lo <= 0.0 || ns < *lo) *lo = ns;
+    if (*hi <= 0.0 || ns > *hi) *hi = ns;
+    track_decide(eng, kind);
 }
 
 static void record_hetero_timing(bm_gpu_bio *eng, int kind, uint64_t key,
-                                 uint32_t total, uint32_t gpu_n, uint32_t cpu_n,
+                                 uint32_t gpu_n, uint32_t cpu_n,
                                  int had_ts, id<MTLCommandBuffer> cb,
                                  uint64_t t_commit, uint64_t t_cpu0,
                                  uint64_t t_cpu1, uint64_t t_wake,
-                                 double *gpu_ns_out)
+                                 uint64_t t_call0, double *gpu_ns_out)
 {
     bio_hetero_track *tr = &eng->track[kind];
-    if (tr->key != key) {
-        tr->key = key;
-        tr->calls = 0u;
-        tr->gpu_rate = 0.0;
-        tr->cpu_rate = 0.0;
-        tr->gpu_frac = default_hetero_frac(kind);
-    }
-    tr->calls++;
+    track_begin(tr, kind, key);
     uint64_t cpu_ns = t_cpu1 > t_cpu0 ? (t_cpu1 - t_cpu0) : 1ull;
     if (cpu_n > 0u) {
         update_rate(&tr->cpu_rate, (double)cpu_n, cpu_ns);
@@ -2518,17 +2635,88 @@ static void record_hetero_timing(bm_gpu_bio *eng, int kind, uint64_t key,
             }
         }
     }
-    if (eng->pinned_split == 0.0f && tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
+    // The split's cost is the whole call, not either arm's share of it.
+    if (t_wake > t_call0) {
+        tr->split_hist[tr->split_hist_i] = (double)(t_wake - t_call0);
+        tr->split_hist_i = (tr->split_hist_i + 1u) % 3u;
+        if (tr->split_hist_n < 3u) tr->split_hist_n++;
+    }
+    // The split's own fraction keeps the estimator it had, so a split row
+    // converges exactly as it did before the route could move.
+    double total = (double)gpu_n + (double)cpu_n;
+    if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0 && total > 0.0) {
         double oh = tr->gpu_launch_ns + tr->gpu_wake_ns;
-        double num = (double)total / tr->cpu_rate - oh;
+        double num = total / tr->cpu_rate - oh;
         double den = (1.0 / tr->gpu_rate) + (1.0 / tr->cpu_rate);
-        double f = (num / den) / (double)total;
-        if (f < BIO_HETERO_MIN_FRAC) f = BIO_HETERO_MIN_FRAC;
+        double f = (num / den) / total;
+        if (f <= BIO_HETERO_MIN_FRAC) {
+            tr->clamped = 1;
+            f = BIO_HETERO_MIN_FRAC;
+        }
         if (f > BIO_HETERO_MAX_FRAC) f = BIO_HETERO_MAX_FRAC;
         if (fabs(f - tr->gpu_frac) > BIO_HETERO_HYSTERESIS) {
             tr->gpu_frac = f;
         }
     }
+    track_decide(eng, kind);
+}
+
+// Which route the call runs, and for a split the GPU item count. The caller
+// runs the whole input on the CPU engine for BIO_ROUTE_CPU, the whole input
+// on the GPU for BIO_ROUTE_GPU, and a split for BIO_ROUTE_SPLIT.
+static int bio_hetero_plan(bm_gpu_bio *eng, int kind, uint64_t key,
+                           uint32_t total, uint32_t step, uint32_t *g_out)
+{
+    bio_hetero_track *tr = &eng->track[kind];
+    if (tr->key != key) track_reset(tr, kind, key);
+
+    if (eng->pinned_split > 0.0f) {
+        uint32_t g = split_count(total, step, (double)eng->pinned_split);
+        if (g == 0u) return BIO_ROUTE_CPU;
+        *g_out = g;
+        return BIO_ROUTE_SPLIT;
+    }
+
+    uint32_t c = tr->calls;
+    int want;
+    if (c < BIO_HETERO_PROBE_AT) {
+        // The split, exactly as before: this is what the caller's first calls
+        // cost today and what places the fraction.
+        want = BIO_ROUTE_SPLIT;
+    } else if (!tr->clamped) {
+        // The estimator is not pinned at the floor, so the split it settled on
+        // is what the estimator asked for; that row keeps base's behaviour
+        // exactly. The probes only pay for themselves where the clamp is what
+        // is holding the GPU share up.
+        want = BIO_ROUTE_SPLIT;
+    } else if (c == 8u || c == 9u) {
+        // The CPU alone. Two samples: the first spins the pool up.
+        want = BIO_ROUTE_CPU;
+    } else if (c == 10u || c == 11u) {
+        // The GPU alone. Also two: the first pays the shape's pipeline
+        // compile, and by now the GPU has been running for eight calls.
+        want = BIO_ROUTE_GPU;
+    } else if (c < BIO_HETERO_PROBE_END) {
+        // The split again, at the fraction the estimator converged to, so the
+        // three routes are compared on one machine state.
+        want = BIO_ROUTE_SPLIT;
+    } else if ((c % BIO_HETERO_SPLIT_TICK) == 0u) {
+        // Keep sampling the split while an arm has the call.
+        want = BIO_ROUTE_SPLIT;
+    } else {
+        want = tr->route;
+    }
+
+    double frac = tr->gpu_frac;
+    if (want == BIO_ROUTE_CPU) frac = 0.0;
+    if (want == BIO_ROUTE_GPU) frac = 1.0;
+
+    if (want == BIO_ROUTE_SPLIT) {
+        uint32_t g = split_count(total, step, frac);
+        if (g == 0u) return BIO_ROUTE_CPU; // cannot split 128B-disjointly
+        *g_out = g;
+    }
+    return want;
 }
 
 bm_status bm_gpu_bio_create(void *device, void *queue, bm_bio_mode mode,
@@ -3763,19 +3951,26 @@ static bm_status bio_align_blocking(bm_gpu_bio *eng,
     uint64_t key = ((uint64_t)desc->batch << 32) ^
                    ((uint64_t)desc->query_len << 16) ^ (uint64_t)desc->ref_len ^
                    ((uint64_t)desc->alphabet_size << 56);
-    uint32_t g_n = (run_mode == BM_BIO_HETERO)
-                       ? choose_split_aligned(eng, kind, key, desc->batch, step)
-                       : desc->batch;
+    uint32_t g_n = desc->batch;
+    int route = BIO_ROUTE_GPU;
+    uint64_t t_call0 = bm_cpu_now_ns();
+    if (run_mode == BM_BIO_HETERO) {
+        route = bio_hetero_plan(eng, kind, key, desc->batch, step, &g_n);
+    }
 
-    if (g_n == 0u) {
-        pthread_mutex_unlock(&eng->lock);
-        return bm_cpu_bio_align_range(
+    if (route == BIO_ROUTE_CPU) {
+        bm_status cst = bm_cpu_bio_align_range(
             desc, (const uint8_t *)qb.contents,
             qlb != nil ? (const uint32_t *)qlb.contents : NULL,
             (const uint8_t *)rb.contents,
             rlb != nil ? (const uint32_t *)rlb.contents : NULL,
             (const int32_t *)smb.contents, (bm_bio_align_result *)ob.contents,
             0u, desc->batch, is_nw, 0u);
+        if (cst == BM_OK) {
+            record_arm(eng, kind, key, BIO_ROUTE_CPU, t_call0, bm_cpu_now_ns());
+        }
+        pthread_mutex_unlock(&eng->lock);
+        return cst;
     }
 
     size_t sc_bytes =
@@ -3801,6 +3996,9 @@ static bm_status bio_align_blocking(bm_gpu_bio *eng,
 
     if (g_n == desc->batch) {
         st = commit_and_wait_locked(eng, cb, gpu_ns_out);
+        if (st == BM_OK && run_mode == BM_BIO_HETERO) {
+            record_arm(eng, kind, key, BIO_ROUTE_GPU, t_call0, bm_cpu_now_ns());
+        }
         pthread_mutex_unlock(&eng->lock);
         return st;
     }
@@ -3836,9 +4034,9 @@ static bm_status bio_align_blocking(bm_gpu_bio *eng,
     uint64_t t_wake = bm_cpu_now_ns();
 
     if (gst == BM_OK && cst == BM_OK) {
-        record_hetero_timing(eng, kind, key, desc->batch, g_n,
+        record_hetero_timing(eng, kind, key, g_n,
                              desc->batch - g_n, cal_wait, cb, t_commit, t_cpu0,
-                             t_cpu1, t_wake, gpu_ns_out);
+                             t_cpu1, t_wake, t_call0, gpu_ns_out);
     }
     pthread_mutex_unlock(&eng->lock);
     return gst != BM_OK ? gst : cst;
@@ -3942,18 +4140,25 @@ bm_status bm_gpu_bio_myers_ed(bm_gpu_bio *eng, const bm_bio_myers_desc *desc,
                    ((uint64_t)desc->query_len << 16) ^ (uint64_t)desc->ref_len ^
                    ((uint64_t)desc->mode << 56) ^
                    ((uint64_t)desc->alphabet_size << 48);
-    uint32_t g_n = (run_mode == BM_BIO_HETERO)
-                       ? choose_split_aligned(eng, kind, key, desc->batch, step)
-                       : desc->batch;
+    uint32_t g_n = desc->batch;
+    int route = BIO_ROUTE_GPU;
+    uint64_t t_call0 = bm_cpu_now_ns();
+    if (run_mode == BM_BIO_HETERO) {
+        route = bio_hetero_plan(eng, kind, key, desc->batch, step, &g_n);
+    }
 
-    if (g_n == 0u) {
-        pthread_mutex_unlock(&eng->lock);
-        return bm_cpu_bio_myers_ed_range(
+    if (route == BIO_ROUTE_CPU) {
+        bm_status cst = bm_cpu_bio_myers_ed_range(
             desc, (const uint8_t *)qb.contents,
             qlb != nil ? (const uint32_t *)qlb.contents : NULL,
             (const uint8_t *)rb.contents,
             rlb != nil ? (const uint32_t *)rlb.contents : NULL,
             (bm_bio_myers_result *)ob.contents, 0u, desc->batch, 0u);
+        if (cst == BM_OK) {
+            record_arm(eng, kind, key, BIO_ROUTE_CPU, t_call0, bm_cpu_now_ns());
+        }
+        pthread_mutex_unlock(&eng->lock);
+        return cst;
     }
 
     size_t sc_bytes = myers_scratch_bytes_needed(desc, g_n);
@@ -3978,6 +4183,9 @@ bm_status bm_gpu_bio_myers_ed(bm_gpu_bio *eng, const bm_bio_myers_desc *desc,
 
     if (g_n == desc->batch) {
         st = commit_and_wait_locked(eng, cb, gpu_ns_out);
+        if (st == BM_OK && run_mode == BM_BIO_HETERO) {
+            record_arm(eng, kind, key, BIO_ROUTE_GPU, t_call0, bm_cpu_now_ns());
+        }
         pthread_mutex_unlock(&eng->lock);
         return st;
     }
@@ -4011,9 +4219,9 @@ bm_status bm_gpu_bio_myers_ed(bm_gpu_bio *eng, const bm_bio_myers_desc *desc,
     uint64_t t_wake = bm_cpu_now_ns();
 
     if (gst == BM_OK && cst == BM_OK) {
-        record_hetero_timing(eng, kind, key, desc->batch, g_n,
+        record_hetero_timing(eng, kind, key, g_n,
                              desc->batch - g_n, cal_wait, cb, t_commit, t_cpu0,
-                             t_cpu1, t_wake, gpu_ns_out);
+                             t_cpu1, t_wake, t_call0, gpu_ns_out);
     }
     pthread_mutex_unlock(&eng->lock);
     return gst != BM_OK ? gst : cst;
@@ -4080,16 +4288,23 @@ bm_status bm_gpu_bio_minimizers(bm_gpu_bio *eng,
     uint32_t step = 128u;
     uint64_t key = ((uint64_t)n_win << 24) ^ ((uint64_t)desc->w << 12) ^
                    (uint64_t)desc->k;
-    uint32_t g_w = (run_mode == BM_BIO_HETERO)
-                       ? choose_split_aligned(eng, kind, key, n_win, step)
-                       : n_win;
+    uint32_t g_w = n_win;
+    int route = BIO_ROUTE_GPU;
+    uint64_t t_call0 = bm_cpu_now_ns();
+    if (run_mode == BM_BIO_HETERO) {
+        route = bio_hetero_plan(eng, kind, key, n_win, step, &g_w);
+    }
 
-    if (g_w == 0u) {
-        pthread_mutex_unlock(&eng->lock);
-        return bm_cpu_bio_minimizers_range(
+    if (route == BIO_ROUTE_CPU) {
+        bm_status cst = bm_cpu_bio_minimizers_range(
             desc, (const uint8_t *)sb.contents, 0u, n_win,
             ob != nil ? (bm_bio_minimizer *)ob.contents : NULL, desc->out_cap,
             out_count, 0u);
+        if (cst == BM_OK) {
+            record_arm(eng, kind, key, BIO_ROUTE_CPU, t_call0, bm_cpu_now_ns());
+        }
+        pthread_mutex_unlock(&eng->lock);
+        return cst;
     }
 
     bio_min_layout lay = make_min_layout(0u, g_w, desc->w);
@@ -4118,6 +4333,9 @@ bm_status bm_gpu_bio_minimizers(bm_gpu_bio *eng,
             uint32_t cnt = *(const uint32_t *)eng->shared_small.contents;
             *out_count = cnt;
             if (cnt > desc->out_cap) st = BM_ERR_RANGE;
+        }
+        if (st == BM_OK && run_mode == BM_BIO_HETERO) {
+            record_arm(eng, kind, key, BIO_ROUTE_GPU, t_call0, bm_cpu_now_ns());
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
@@ -4178,8 +4396,9 @@ bm_status bm_gpu_bio_minimizers(bm_gpu_bio *eng,
             memcpy((bm_bio_minimizer *)ob.contents + gpu_cnt, eng->cpu_tmp,
                    (size_t)copy_n * sizeof(bm_bio_minimizer));
         }
-        record_hetero_timing(eng, kind, key, n_win, g_w, cpu_w, cal_wait, cb,
-                             t_commit, t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+        record_hetero_timing(eng, kind, key, g_w, cpu_w, cal_wait, cb,
+                             t_commit, t_cpu0, t_cpu1, t_wake, t_call0,
+                             gpu_ns_out);
         if (total > desc->out_cap) {
             gst = BM_ERR_RANGE;
         }
@@ -4253,17 +4472,24 @@ bm_status bm_gpu_bio_kmer_count(bm_gpu_bio *eng, const bm_bio_kmer_desc *desc,
     const int kind = 4;
     uint32_t step = 128u;
     uint64_t key = ((uint64_t)n_kmers << 16) ^ (uint64_t)desc->k;
-    uint32_t g_k = (run_mode == BM_BIO_HETERO)
-                       ? choose_split_aligned(eng, kind, key, n_kmers, step)
-                       : n_kmers;
+    uint32_t g_k = n_kmers;
+    int route = BIO_ROUTE_GPU;
+    uint64_t t_call0 = bm_cpu_now_ns();
+    if (run_mode == BM_BIO_HETERO) {
+        route = bio_hetero_plan(eng, kind, key, n_kmers, step, &g_k);
+    }
 
-    if (g_k == 0u) {
-        pthread_mutex_unlock(&eng->lock);
-        return bm_cpu_bio_kmer_count_range(
+    if (route == BIO_ROUTE_CPU) {
+        bm_status cst = bm_cpu_bio_kmer_count_range(
             desc, (const uint8_t *)sb.contents, 0u, n_kmers,
             okb != nil ? (uint64_t *)okb.contents : NULL,
             ocb != nil ? (uint32_t *)ocb.contents : NULL, desc->out_cap,
             out_num_kmers, 0u);
+        if (cst == BM_OK) {
+            record_arm(eng, kind, key, BIO_ROUTE_CPU, t_call0, bm_cpu_now_ns());
+        }
+        pthread_mutex_unlock(&eng->lock);
+        return cst;
     }
 
     bio_kmer_layout lay = make_kmer_layout(g_k, desc->k);
@@ -4289,6 +4515,9 @@ bm_status bm_gpu_bio_kmer_count(bm_gpu_bio *eng, const bm_bio_kmer_desc *desc,
                 *out_num_kmers = dist;
                 if (dist > desc->out_cap) st = BM_ERR_RANGE;
             }
+        }
+        if (st == BM_OK && run_mode == BM_BIO_HETERO) {
+            record_arm(eng, kind, key, BIO_ROUTE_GPU, t_call0, bm_cpu_now_ns());
         }
         pthread_mutex_unlock(&eng->lock);
         return st;
@@ -4398,8 +4627,9 @@ bm_status bm_gpu_bio_kmer_count(bm_gpu_bio *eng, const bm_bio_kmer_desc *desc,
             j++; tot++;
         }
         *out_num_kmers = tot;
-        record_hetero_timing(eng, kind, key, n_kmers, g_k, cpu_k, cal_wait, cb,
-                             t_commit, t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+        record_hetero_timing(eng, kind, key, g_k, cpu_k, cal_wait, cb,
+                             t_commit, t_cpu0, t_cpu1, t_wake, t_call0,
+                             gpu_ns_out);
         if (tot > desc->out_cap) {
             gst = BM_ERR_RANGE;
         }
@@ -4572,17 +4802,23 @@ bm_status bm_gpu_bio_fm_count(bm_gpu_bio *eng, const bm_bio_fm_count_desc *desc,
     uint32_t step = cacheline_step_u32(sizeof(bm_bio_fm_interval)); // 16 reads
     uint64_t key = ((uint64_t)desc->n_reads << 24) ^
                    ((uint64_t)desc->read_len << 16) ^ (uint64_t)desc->ref_len;
-    uint32_t g_n =
-        (run_mode == BM_BIO_HETERO)
-            ? choose_split_aligned(eng, kind, key, desc->n_reads, step)
-            : desc->n_reads;
+    uint32_t g_n = desc->n_reads;
+    int route = BIO_ROUTE_GPU;
+    uint64_t t_call0 = bm_cpu_now_ns();
+    if (run_mode == BM_BIO_HETERO) {
+        route = bio_hetero_plan(eng, kind, key, desc->n_reads, step, &g_n);
+    }
 
-    if (g_n == 0u) {
-        pthread_mutex_unlock(&eng->lock);
-        return bm_cpu_bio_fm_count_range(
+    if (route == BIO_ROUTE_CPU) {
+        bm_status cst = bm_cpu_bio_fm_count_range(
             desc, ib.contents, ib.length, (const uint8_t *)rb.contents,
             rlb != nil ? (const uint32_t *)rlb.contents : NULL,
             (bm_bio_fm_interval *)ob.contents, 0u, desc->n_reads, 0u);
+        if (cst == BM_OK) {
+            record_arm(eng, kind, key, BIO_ROUTE_CPU, t_call0, bm_cpu_now_ns());
+        }
+        pthread_mutex_unlock(&eng->lock);
+        return cst;
     }
 
     id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
@@ -4599,6 +4835,9 @@ bm_status bm_gpu_bio_fm_count(bm_gpu_bio *eng, const bm_bio_fm_count_desc *desc,
 
     if (g_n == desc->n_reads) {
         st = commit_and_wait_locked(eng, cb, gpu_ns_out);
+        if (st == BM_OK && run_mode == BM_BIO_HETERO) {
+            record_arm(eng, kind, key, BIO_ROUTE_GPU, t_call0, bm_cpu_now_ns());
+        }
         pthread_mutex_unlock(&eng->lock);
         return st;
     }
@@ -4632,9 +4871,9 @@ bm_status bm_gpu_bio_fm_count(bm_gpu_bio *eng, const bm_bio_fm_count_desc *desc,
     uint64_t t_wake = bm_cpu_now_ns();
 
     if (gst == BM_OK && cst == BM_OK) {
-        record_hetero_timing(eng, kind, key, desc->n_reads, g_n,
-                             desc->n_reads - g_n, cal_wait, cb, t_commit,
-                             t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+        record_hetero_timing(eng, kind, key, g_n, desc->n_reads - g_n,
+                             cal_wait, cb, t_commit, t_cpu0, t_cpu1, t_wake,
+                             t_call0, gpu_ns_out);
     }
     pthread_mutex_unlock(&eng->lock);
     return gst != BM_OK ? gst : cst;
