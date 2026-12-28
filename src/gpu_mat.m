@@ -114,6 +114,59 @@ HIDDEN bm_status bm_mat_cpu_xrd_hist_to_iq(
 #define MAT_HETERO_PROBE_SHIFT_MAX 6u
 #define MAT_HETERO_WALL_CREEP 1.03
 
+// AUTO's crossover to the CPU arm, one per op, because the six ops differ by
+// three orders of magnitude in per-point cost. Each op keys on the work it
+// actually does per call; below the value given here the CPU arm answers the
+// call in less wall time than the GPU's fixed per-call cost.
+//
+//   ch     batch * nz * ny * nx * n_steps
+//   ac     n_orders * nz * ny * nx * n_steps
+//   homog  nz * ny * nx * n_comp * n_iters
+//   cp     n_grains * n_steps
+//   eam    n_atoms * neighbours inside r_cut
+//   xrd    DIRECT n_atoms^2 * n_q, HIST n_atoms^2 + n_bins * n_q
+//
+// homog keeps n_iters in its term: both engines pay a fixed cost per
+// iteration, but their per-call floors differ by 5.6x (0.13 ms CPU against
+// 0.72 ms GPU at 2D 64x64), so at that grid the CPU wins by 3.7x at one
+// iteration and loses by 1.2x at sixty.
+//
+// homog also needs a ceiling on the grid by itself. At 2D 128x128 (16384
+// voxels) the CPU arm wins a single iteration by 1.16x and loses every longer
+// call (1.00x at two iterations, 1.09x at five, 1.22x at ten), while at 8192
+// voxels it wins by 1.9x at two and three iterations and only 1.02-1.14x at
+// one and six; a work-only test sends the 16384-voxel grid to the slower
+// engine whenever the iteration count is small. The ceiling therefore sits at
+// 4096 voxels, where every measured row leads by at least 1.99x.
+//
+// allen_cahn's CPU arm keeps winning far past the grids first measured (2.4x
+// at 4.2M point-steps, 1.8x at 16.8M), so its cut sits where the lead falls
+// under 1.5x: 1.81x at 6.3M against 1.41-1.75x at 12.6M, 1.3-1.45x at 33.5M
+// and 0.9-1.4x at 67M.
+//
+// cp carries a second condition because its alternative changes at 2048
+// grains. Below that AUTO falls back to the GPU alone, and the CPU arm leads
+// it by 40x at 64 grain-steps, 4.1x at 32768 and 1.9x at 65536 before it
+// collapses to 1.08x at 131072. At or above 2048 grains AUTO already splits
+// the call with HETERO, and the CPU arm against that split has no structure in
+// the work term at all (2.2x at 9000 grain-steps, 1.2x at 16384, 0.83x at
+// 24000, 1.7x at 32768), so it is not taken there.
+//
+// eam's cut is placed on the numbers taken at load 13, not at load 6: the CPU
+// arm is pooled across the cores, so its wall time rises by half between those
+// two loads and a cut set at the quiet-load crossover sends calls to the CPU
+// arm at the point where it is level with the GPU (0.970 ms against 0.978 ms
+// at 100602 bonds at load 13).
+#define MAT_CH_CPU_MAX_WORK 65536ull
+#define MAT_AC_CPU_MAX_WORK 8388608ull
+#define MAT_HOMOG_CPU_MAX_WORK 262144ull
+#define MAT_HOMOG_CPU_MAX_VOX 4096ull
+#define MAT_CP_CPU_MAX_WORK 98304ull
+#define MAT_CP_HETERO_MIN_GRAINS 2048ull
+#define MAT_EAM_CPU_MAX_WORK 81920ull
+#define MAT_XRD_DIRECT_CPU_MAX_WORK 65536ull
+#define MAT_XRD_HIST_CPU_MAX_WORK 0ull
+
 enum {
     MAT_OP_CH = 0,
     MAT_OP_AC = 1,
@@ -4138,7 +4191,17 @@ bm_status bm_gpu_mat_cahn_hilliard_f32(bm_gpu_mat *ctx,
             return BM_ERR_ARG;
         }
         if (eff == BM_MAT_AUTO) {
-            eff = (!any_priv && desc->batch >= 2u) ? BM_MAT_HETERO : BM_MAT_GPU;
+            // Every step of every batch plane goes into one command buffer, so
+            // the GPU's dispatch cost is paid once per call and the work term
+            // carries the step count.
+            const uint64_t work =
+                (uint64_t)desc->batch * vox * (uint64_t)desc->n_steps;
+            if (!any_priv && work < MAT_CH_CPU_MAX_WORK) {
+                eff = BM_MAT_CPU;
+            } else {
+                eff = (!any_priv && desc->batch >= 2u) ? BM_MAT_HETERO
+                                                       : BM_MAT_GPU;
+            }
         }
         if (eff == BM_MAT_HETERO && desc->batch < 2u) eff = BM_MAT_GPU;
         if (eff == BM_MAT_CPU) {
@@ -4549,7 +4612,17 @@ bm_status bm_gpu_mat_allen_cahn_f32(bm_gpu_mat *ctx, const bm_mat_ac_desc *desc,
         if ((eff == BM_MAT_CPU || eff == BM_MAT_HETERO) && any_priv) {
             return BM_ERR_ARG;
         }
-        if (eff == BM_MAT_AUTO || eff == BM_MAT_HETERO) eff = BM_MAT_GPU;
+        // No batch field: the grid itself times the order count, and the step
+        // count is the per-call work.
+        const uint64_t pts =
+            (uint64_t)desc->n_orders * desc->nz * desc->ny * desc->nx;
+        if (eff == BM_MAT_AUTO) {
+            eff = (!any_priv &&
+                   pts * (uint64_t)desc->n_steps < MAT_AC_CPU_MAX_WORK)
+                      ? BM_MAT_CPU
+                      : BM_MAT_GPU;
+        }
+        if (eff == BM_MAT_HETERO) eff = BM_MAT_GPU;
         if (eff == BM_MAT_CPU) {
             return bm_cpu_mat_allen_cahn_f32(
                 desc, (const float *)ei_b.contents, (float *)eo_b.contents,
@@ -5164,7 +5237,16 @@ bm_status bm_gpu_mat_fft_homog_f32(bm_gpu_mat *ctx,
         if ((eff == BM_MAT_CPU || eff == BM_MAT_HETERO) && any_priv) {
             return BM_ERR_ARG;
         }
-        if (eff == BM_MAT_AUTO || eff == BM_MAT_HETERO) eff = BM_MAT_GPU;
+        if (eff == BM_MAT_AUTO) {
+            // Grid times tensor components times iterations, with the grid
+            // capped on its own account: see MAT_HOMOG_CPU_MAX_VOX.
+            const uint64_t work = vox * nc * (uint64_t)desc->n_iters;
+            eff = (!any_priv && vox <= MAT_HOMOG_CPU_MAX_VOX &&
+                   work < MAT_HOMOG_CPU_MAX_WORK)
+                      ? BM_MAT_CPU
+                      : BM_MAT_GPU;
+        }
+        if (eff == BM_MAT_HETERO) eff = BM_MAT_GPU;
         if (eff == BM_MAT_CPU) {
             return bm_cpu_mat_fft_homog_f32(
                 desc, (const float *)lam_b.contents,
@@ -5496,7 +5578,20 @@ bm_status bm_gpu_mat_crystal_plast_f32(
             lcm_u64(align128_step(36ull), align128_step(48ull)),
             align128_step(24ull));
         if (eff == BM_MAT_AUTO) {
-            eff = (!any_priv && B >= 2048ull) ? BM_MAT_HETERO : BM_MAT_GPU;
+            // Every sub-step of every grain is one command buffer, so the work
+            // term carries the step count. The CPU arm is only taken below the
+            // grain count where AUTO already splits a call with HETERO, where
+            // its lead over the GPU alone is 1.9x to 40x; see the note above
+            // on why the HETERO range is left to the split.
+            const uint64_t work = B * (uint64_t)desc->n_steps;
+            if (!any_priv && B < MAT_CP_HETERO_MIN_GRAINS &&
+                work < MAT_CP_CPU_MAX_WORK) {
+                eff = BM_MAT_CPU;
+            } else {
+                eff = (!any_priv && B >= MAT_CP_HETERO_MIN_GRAINS)
+                          ? BM_MAT_HETERO
+                          : BM_MAT_GPU;
+            }
         }
         if (eff == BM_MAT_HETERO && B <= step128) eff = BM_MAT_GPU;
         if (eff == BM_MAT_CPU) {
@@ -6092,8 +6187,22 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
             return BM_ERR_ARG;
         }
         const uint64_t step128 = align128_step(4ull);
+        // Per-atom cost is the neighbour count inside r_cut, not the atom
+        // count: a denser box of the same atom count costs more per atom, and
+        // 4/3 pi r_cut^3 N / V is that count for a uniform density.
+        const double nbs_per_atom =
+            (4.0 * MAT_PI / 3.0) *
+            ((double)desc->r_cut * (double)desc->r_cut * (double)desc->r_cut) *
+            (double)N /
+            ((double)desc->box_x * (double)desc->box_y * (double)desc->box_z);
+        const uint64_t auto_work = (uint64_t)((double)N * nbs_per_atom);
         if (eff == BM_MAT_AUTO) {
-            eff = (!any_priv && N >= 8192ull) ? BM_MAT_HETERO : BM_MAT_GPU;
+            if (!any_priv && auto_work < MAT_EAM_CPU_MAX_WORK) {
+                eff = BM_MAT_CPU;
+            } else {
+                eff = (!any_priv && N >= 8192ull) ? BM_MAT_HETERO
+                                                  : BM_MAT_GPU;
+            }
         }
         if (eff == BM_MAT_HETERO && N <= step128) eff = BM_MAT_GPU;
         if (eff == BM_MAT_CPU) {
@@ -6744,10 +6853,26 @@ bm_status bm_gpu_mat_debye_xrd_f32(bm_gpu_mat *ctx, const bm_mat_xrd_desc *desc,
         const int can_split =
             (desc->method == BM_MAT_XRD_DIRECT) ? (desc->n_q > 32u)
                                                 : (desc->n_atoms > 128u);
+        // DIRECT costs n_atoms^2 * n_q pairwise sinc evaluations; HIST replaces
+        // the q loop with a pair-distance histogram and a transform over
+        // n_bins * n_q, so the two methods cross over at different sizes.
+        const uint64_t pairs = (uint64_t)desc->n_atoms * desc->n_atoms;
+        const uint64_t bins = desc->n_bins > 0u ? (uint64_t)desc->n_bins
+                                                : 4096ull;
+        const uint64_t auto_work =
+            (desc->method == BM_MAT_XRD_DIRECT) ? pairs * desc->n_q
+                                                : pairs + bins * desc->n_q;
         if (eff == BM_MAT_AUTO) {
-            eff = (!any_priv && can_split && desc->n_atoms >= 2048u)
-                      ? BM_MAT_HETERO
-                      : BM_MAT_GPU;
+            const uint64_t cut = (desc->method == BM_MAT_XRD_DIRECT)
+                                     ? MAT_XRD_DIRECT_CPU_MAX_WORK
+                                     : MAT_XRD_HIST_CPU_MAX_WORK;
+            if (!any_priv && auto_work < cut) {
+                eff = BM_MAT_CPU;
+            } else {
+                eff = (!any_priv && can_split && desc->n_atoms >= 2048u)
+                          ? BM_MAT_HETERO
+                          : BM_MAT_GPU;
+            }
         }
         if (eff == BM_MAT_HETERO && !can_split) eff = BM_MAT_GPU;
         if (eff == BM_MAT_CPU) {

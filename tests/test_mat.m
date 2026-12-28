@@ -1659,6 +1659,278 @@ static void test_hw_all6_parity(id<MTLDevice> dev, bm_gpu_mat *ctxs[4])
     }
 }
 
+// AUTO must take the CPU arm below its measured crossover and the GPU above
+// it. The route is asserted on info.gpu_ns, which is 0.0 when no command
+// buffer ran, and the CPU-route output is compared byte for byte against the
+// same call issued in BM_MAT_CPU.
+static void auto_route_check(const char *what, bm_status st,
+                             const bm_mat_info *inf, int expect_cpu,
+                             const void *auto_out, const void *cpu_out,
+                             size_t bytes)
+{
+    CHECK(st == BM_OK, "%s AUTO status %d", what, (int)st);
+    if (expect_cpu) {
+        CHECK(inf->gpu_ns == 0.0, "%s AUTO ran a command buffer (gpu_ns=%.1f)",
+              what, inf->gpu_ns);
+        CHECK(inf->gpu_items == 0u, "%s AUTO gpu_items=%llu", what,
+              (unsigned long long)inf->gpu_items);
+        CHECK(inf->cpu_items > 0u, "%s AUTO cpu_items=0", what);
+        CHECK(memcmp(auto_out, cpu_out, bytes) == 0,
+              "%s AUTO output != CPU arm output", what);
+    } else {
+        CHECK(inf->gpu_ns > 0.0, "%s AUTO took no command buffer (gpu_ns=%.1f)",
+              what, inf->gpu_ns);
+        CHECK(inf->gpu_items > 0u, "%s AUTO gpu_items=0", what);
+    }
+}
+
+static void test_hw_auto_cpu_arm(id<MTLDevice> dev, bm_gpu_mat *auto_ctx,
+                                 bm_gpu_mat *cpu_ctx)
+{
+    uint64_t seed = 17440ull;
+    bm_mat_params par = {0u, 0u};
+    bm_mat_info ia, ic;
+
+    // 1. Cahn-Hilliard: batch 2 at 32x32x2 steps is 4096 point-steps, below the
+    //    cut; batch 1 at 256x256x4 steps is 262144, above it.
+    for (int big = 0; big < 2; big++) {
+        const uint32_t B = big ? 1u : 2u, side = big ? 256u : 32u;
+        const uint32_t steps = big ? 4u : 2u;
+        bm_mat_ch_desc d = bm_mat_ch_desc_default(B, 1u, side, side, steps,
+                                                  BM_MAT_CH_ASYM_01);
+        const size_t n = (size_t)B * side * side;
+        float *ci = (float *)malloc(n * sizeof(float));
+        for (size_t i = 0u; i < n; i++)
+            ci[i] = 0.5f + 0.12f * (float)(2.0 * rng_u01(&seed) - 1.0);
+        id<MTLBuffer> bi = make_shared_buf(dev, ci, n * sizeof(float));
+        id<MTLBuffer> ba = make_shared_buf(dev, NULL, n * sizeof(float));
+        id<MTLBuffer> bc = make_shared_buf(dev, NULL, n * sizeof(float));
+        bm_status s1 = bm_gpu_mat_cahn_hilliard_f32(auto_ctx, &d,
+                                                    (__bridge void *)bi,
+                                                    (__bridge void *)ba, &par, &ia);
+        bm_status s2 = bm_gpu_mat_cahn_hilliard_f32(cpu_ctx, &d,
+                                                    (__bridge void *)bi,
+                                                    (__bridge void *)bc, &par, &ic);
+        CHECK(s2 == BM_OK, "ch cpu arm status %d", (int)s2);
+        auto_route_check(big ? "ch big" : "ch small", s1, &ia, !big,
+                         ba.contents, bc.contents, n * sizeof(float));
+        free(ci);
+    }
+
+    // 2. Allen-Cahn: 2 orders at 32x32 over one step is 2048 point-steps,
+    //    below the cut; 1024x1024 over 32 steps is 33.5e6, above it.
+    for (int big = 0; big < 2; big++) {
+        const uint32_t side = big ? 1024u : 32u, orders = big ? 1u : 2u;
+        const uint32_t steps = big ? 32u : 1u;
+        bm_mat_ac_desc d = bm_mat_ac_desc_default(1u, side, side, orders, steps);
+        const size_t n = (size_t)orders * side * side;
+        float *ei = (float *)malloc(n * sizeof(float));
+        for (size_t i = 0u; i < n; i++) ei[i] = (float)rng_u01(&seed);
+        id<MTLBuffer> bi = make_shared_buf(dev, ei, n * sizeof(float));
+        id<MTLBuffer> ba = make_shared_buf(dev, NULL, n * sizeof(float));
+        id<MTLBuffer> bc = make_shared_buf(dev, NULL, n * sizeof(float));
+        bm_status s1 = bm_gpu_mat_allen_cahn_f32(auto_ctx, &d,
+                                                  (__bridge void *)bi,
+                                                  (__bridge void *)ba, &par, &ia);
+        bm_status s2 = bm_gpu_mat_allen_cahn_f32(cpu_ctx, &d,
+                                                  (__bridge void *)bi,
+                                                  (__bridge void *)bc, &par, &ic);
+        CHECK(s2 == BM_OK, "ac cpu arm status %d", (int)s2);
+        auto_route_check(big ? "ac big" : "ac small", s1, &ia, !big,
+                         ba.contents, bc.contents, n * sizeof(float));
+        free(ei);
+    }
+
+    // 3. FFT homogenization: 64x64 over 4 iterations is 49152 work units on a
+    //    4096-voxel grid, just inside both the work cut and the grid ceiling;
+    //    128x128 over 2 iterations is 49152 as well but on a 16384-voxel grid,
+    //    above the ceiling, where the CPU arm is level with the GPU from two
+    //    iterations up; 64x64 over 60 iterations is 737280, above the cut.
+    for (int row = 0; row < 3; row++) {
+        const uint32_t side = row == 1 ? 128u : 64u;
+        const uint32_t iters = row == 0 ? 4u : (row == 1 ? 2u : 60u);
+        bm_mat_homog_desc d = bm_mat_homog_desc_default(1u, side, side, iters,
+                                                        BM_MAT_HOMOG_CG);
+        const size_t vox = (size_t)side * side, nc = 3u;
+        float *lam = (float *)malloc(vox * sizeof(float));
+        float *mu = (float *)malloc(vox * sizeof(float));
+        for (size_t i = 0u; i < vox; i++) {
+            const int p2 = ((i % side) >= side / 2u);
+            lam[i] = p2 ? 40.0f : 12.0f;
+            mu[i] = p2 ? 16.0f : 4.0f;
+        }
+        id<MTLBuffer> bl = make_shared_buf(dev, lam, vox * sizeof(float));
+        id<MTLBuffer> bm = make_shared_buf(dev, mu, vox * sizeof(float));
+        id<MTLBuffer> ba = make_shared_buf(dev, NULL, nc * vox * sizeof(float));
+        id<MTLBuffer> bc = make_shared_buf(dev, NULL, nc * vox * sizeof(float));
+        id<MTLBuffer> msa = make_shared_buf(dev, NULL, 24u);
+        id<MTLBuffer> msc = make_shared_buf(dev, NULL, 24u);
+        bm_status s1 = bm_gpu_mat_fft_homog_f32(auto_ctx, &d,
+                                                (__bridge void *)bl,
+                                                (__bridge void *)bm,
+                                                (__bridge void *)ba, NULL,
+                                                (__bridge void *)msa, &par, &ia);
+        bm_status s2 = bm_gpu_mat_fft_homog_f32(cpu_ctx, &d,
+                                                (__bridge void *)bl,
+                                                (__bridge void *)bm,
+                                                (__bridge void *)bc, NULL,
+                                                (__bridge void *)msc, &par, &ic);
+        CHECK(s2 == BM_OK, "homog cpu arm status %d row=%d", (int)s2, row);
+        auto_route_check(row == 0 ? "homog small"
+                                  : (row == 1 ? "homog wide" : "homog big"),
+                         s1, &ia, row == 0, ba.contents, bc.contents,
+                         nc * vox * sizeof(float));
+        free(lam);
+        free(mu);
+    }
+
+    // 4. Crystal plasticity: 256 grains over 2 steps is 512 grain-steps on a
+    //    grain count below 2048, so the CPU arm takes it; 4096 grains over 2
+    //    steps is 8192 grain-steps, inside the work cut but above that grain
+    //    count, where AUTO already splits the call with HETERO and the CPU arm
+    //    does not lead that split; 1024 grains over 128 steps is 131072, above
+    //    the work cut, where its lead over the GPU has fallen to 1.1x.
+    for (int row = 0; row < 3; row++) {
+        const uint32_t B = row == 0 ? 256u : (row == 1 ? 4096u : 1024u);
+        const uint32_t steps = row == 0 ? 2u : (row == 1 ? 2u : 128u);
+        bm_mat_cp_desc d = bm_mat_cp_desc_default(B, steps, BM_MAT_CP_FCC);
+        float *ri = (float *)malloc((size_t)B * 9u * sizeof(float));
+        float *gi = (float *)malloc((size_t)B * 12u * sizeof(float));
+        float *vg = (float *)calloc((size_t)B * 9u, sizeof(float));
+        for (uint32_t i = 0u; i < B; i++) {
+            make_rot_zyx(0.01 * (double)(i % 97u), 0.2, 0.3, ri + i * 9u);
+            for (int a = 0; a < 12; a++) gi[i * 12u + (uint32_t)a] = 100.0f;
+            vg[i * 9u + 0u] = 1e-3f;
+            vg[i * 9u + 4u] = -5e-4f;
+            vg[i * 9u + 8u] = -5e-4f;
+        }
+        id<MTLBuffer> bri = make_shared_buf(dev, ri, (size_t)B * 9u * sizeof(float));
+        id<MTLBuffer> bgi = make_shared_buf(dev, gi, (size_t)B * 12u * sizeof(float));
+        id<MTLBuffer> bvg = make_shared_buf(dev, vg, (size_t)B * 9u * sizeof(float));
+        id<MTLBuffer> roa = make_shared_buf(dev, NULL, (size_t)B * 9u * sizeof(float));
+        id<MTLBuffer> roc = make_shared_buf(dev, NULL, (size_t)B * 9u * sizeof(float));
+        id<MTLBuffer> goa = make_shared_buf(dev, NULL, (size_t)B * 12u * sizeof(float));
+        id<MTLBuffer> goc = make_shared_buf(dev, NULL, (size_t)B * 12u * sizeof(float));
+        id<MTLBuffer> soa = make_shared_buf(dev, NULL, (size_t)B * 6u * sizeof(float));
+        id<MTLBuffer> soc = make_shared_buf(dev, NULL, (size_t)B * 6u * sizeof(float));
+        bm_status s1 = bm_gpu_mat_crystal_plast_f32(
+            auto_ctx, &d, (__bridge void *)bri, (__bridge void *)bgi, NULL,
+            (__bridge void *)bvg, (__bridge void *)roa, (__bridge void *)goa,
+            (__bridge void *)soa, NULL, &par, &ia);
+        bm_status s2 = bm_gpu_mat_crystal_plast_f32(
+            cpu_ctx, &d, (__bridge void *)bri, (__bridge void *)bgi, NULL,
+            (__bridge void *)bvg, (__bridge void *)roc, (__bridge void *)goc,
+            (__bridge void *)soc, NULL, &par, &ic);
+        CHECK(s2 == BM_OK, "cp cpu arm status %d row=%d", (int)s2, row);
+        auto_route_check(row == 0 ? "cp small"
+                                  : (row == 1 ? "cp split" : "cp big"),
+                         s1, &ia, row == 0, roa.contents, roc.contents,
+                         (size_t)B * 9u * sizeof(float));
+        if (row == 1) {
+            CHECK(ia.cpu_items + ia.gpu_items == B, "cp split items %llu",
+                  (unsigned long long)(ia.cpu_items + ia.gpu_items));
+        }
+        free(ri);
+        free(gi);
+        free(vg);
+    }
+
+    // 5. EAM: 32 atoms at 5.5 neighbours is 176 units, below the cut; 4000
+    //    atoms at 34.5 neighbours is 138000, above it and still below the
+    //    HETERO threshold.
+    for (int big = 0; big < 2; big++) {
+        const uint32_t nc = big ? 10u : 2u;
+        const uint32_t N = 4u * nc * nc * nc;
+        const float rc = big ? 4.6f : 2.5f;
+        const double a = 3.615;
+        bm_mat_eam_desc d =
+            bm_mat_eam_desc_default(N, 64u, 64u, (float)((double)nc * a), rc, 20.0f);
+        CHECK(bm_mat_eam_desc_check(&d) == BM_OK, "eam desc big=%d", big);
+        float *pos = (float *)malloc((size_t)N * 3u * sizeof(float));
+        float *phi = (float *)malloc(d.n_r * sizeof(float));
+        float *rho = (float *)malloc(d.n_r * sizeof(float));
+        float *emb = (float *)malloc(d.n_rho * sizeof(float));
+        build_cu_eam_tables(d.n_r, d.n_rho, d.r_cut, d.rho_max, phi, rho, emb);
+        build_fcc_lattice(nc, a, pos, &seed, 0.05);
+        id<MTLBuffer> bp = make_shared_buf(dev, pos, (size_t)N * 3u * sizeof(float));
+        id<MTLBuffer> bph = make_shared_buf(dev, phi, d.n_r * sizeof(float));
+        id<MTLBuffer> brh = make_shared_buf(dev, rho, d.n_r * sizeof(float));
+        id<MTLBuffer> bem = make_shared_buf(dev, emb, d.n_rho * sizeof(float));
+        id<MTLBuffer> fa = make_shared_buf(dev, NULL, (size_t)N * 3u * sizeof(float));
+        id<MTLBuffer> fc = make_shared_buf(dev, NULL, (size_t)N * 3u * sizeof(float));
+        id<MTLBuffer> ea = make_shared_buf(dev, NULL, (size_t)N * sizeof(float));
+        id<MTLBuffer> ec = make_shared_buf(dev, NULL, (size_t)N * sizeof(float));
+        bm_status s1 = bm_gpu_mat_eam_f32(
+            auto_ctx, &d, (__bridge void *)bp, (__bridge void *)bph,
+            (__bridge void *)brh, (__bridge void *)bem, (__bridge void *)fa,
+            (__bridge void *)ea, NULL, &par, &ia);
+        bm_status s2 = bm_gpu_mat_eam_f32(
+            cpu_ctx, &d, (__bridge void *)bp, (__bridge void *)bph,
+            (__bridge void *)brh, (__bridge void *)bem, (__bridge void *)fc,
+            (__bridge void *)ec, NULL, &par, &ic);
+        CHECK(s2 == BM_OK, "eam cpu arm status %d", (int)s2);
+        auto_route_check(big ? "eam big" : "eam small", s1, &ia, !big,
+                         fa.contents, fc.contents, (size_t)N * 3u * sizeof(float));
+        free(pos);
+        free(phi);
+        free(rho);
+        free(emb);
+    }
+    // 6. Debye XRD: 32 atoms over 16 q-vectors is 16384 pairwise sinc terms,
+    //    below the DIRECT cut; 128 atoms over 400 q-vectors is 6.5e6, above it.
+    //    HIST has no CPU arm at any measured size, so it stays on the GPU even
+    //    when it is small.
+    for (int row = 0; row < 3; row++) {
+        const uint32_t N = row == 0 ? 32u : (row == 1 ? 128u : 1024u);
+        const uint32_t Q = row == 0 ? 16u : 400u;
+        const bm_mat_xrd_method method =
+            row == 2 ? BM_MAT_XRD_HIST : BM_MAT_XRD_DIRECT;
+        bm_mat_xrd_desc d = bm_mat_xrd_desc_default(N, 2u, Q, method);
+        if (method == BM_MAT_XRD_HIST) {
+            d.n_bins = 4096u;
+            d.r_max = 40.0f;
+        }
+        float *pos = (float *)malloc((size_t)N * 3u * sizeof(float));
+        uint32_t *sp = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+        float *ff = (float *)malloc((size_t)2u * Q * sizeof(float));
+        float *qv = (float *)malloc((size_t)Q * sizeof(float));
+        for (uint32_t i = 0u; i < N; i++) {
+            pos[i * 3u + 0u] = (float)(40.0 * rng_u01(&seed));
+            pos[i * 3u + 1u] = (float)(40.0 * rng_u01(&seed));
+            pos[i * 3u + 2u] = (float)(40.0 * rng_u01(&seed));
+            sp[i] = i % 2u;
+        }
+        for (uint32_t k = 0u; k < Q; k++) qv[k] = 0.12f * (float)k;
+        for (uint32_t s = 0u; s < 2u; s++)
+            for (uint32_t k = 0u; k < Q; k++)
+                ff[s * Q + k] = (float)((10.0 + 4.0 * s) * exp(-0.02 * qv[k] * qv[k]));
+        id<MTLBuffer> bp = make_shared_buf(dev, pos, (size_t)N * 3u * sizeof(float));
+        id<MTLBuffer> bsp = make_shared_buf(dev, sp, (size_t)N * sizeof(uint32_t));
+        id<MTLBuffer> bff = make_shared_buf(dev, ff, (size_t)2u * Q * sizeof(float));
+        id<MTLBuffer> bq = make_shared_buf(dev, qv, (size_t)Q * sizeof(float));
+        id<MTLBuffer> oa = make_shared_buf(dev, NULL, (size_t)Q * sizeof(float));
+        id<MTLBuffer> oc = make_shared_buf(dev, NULL, (size_t)Q * sizeof(float));
+        bm_status s1 = bm_gpu_mat_debye_xrd_f32(
+            auto_ctx, &d, (__bridge void *)bp, (__bridge void *)bsp,
+            (__bridge void *)bff, (__bridge void *)bq, (__bridge void *)oa,
+            &par, &ia);
+        bm_status s2 = bm_gpu_mat_debye_xrd_f32(
+            cpu_ctx, &d, (__bridge void *)bp, (__bridge void *)bsp,
+            (__bridge void *)bff, (__bridge void *)bq, (__bridge void *)oc,
+            &par, &ic);
+        CHECK(s2 == BM_OK, "xrd cpu arm status %d row=%d", (int)s2, row);
+        const char *what = row == 0 ? "xrd direct small"
+                                    : (row == 1 ? "xrd direct big"
+                                                : "xrd hist");
+        auto_route_check(what, s1, &ia, row == 0, oa.contents, oc.contents,
+                         (size_t)Q * sizeof(float));
+        free(pos);
+        free(sp);
+        free(ff);
+        free(qv);
+    }
+}
+
 static void test_hw_private_and_errors(id<MTLDevice> dev, id<MTLCommandQueue> q,
                                        bm_gpu_mat *ctxs[4])
 {
@@ -2702,6 +2974,7 @@ static int run_hw_suite(void)
         }
         if (g_fails == 0) {
             test_hw_all6_parity(dev, ctxs);
+            test_hw_auto_cpu_arm(dev, ctxs[BM_MAT_AUTO], ctxs[BM_MAT_CPU]);
             test_hw_private_and_errors(dev, q, ctxs);
             test_hw_single_cb_encode_canaries_and_inflight(dev, q, ctxs[BM_MAT_GPU]);
             test_hw_hetero_splits_and_66_recal(dev, ctxs[BM_MAT_HETERO]);
