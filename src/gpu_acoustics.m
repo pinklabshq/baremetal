@@ -74,6 +74,8 @@ AC_HIDDEN bm_status bm_acoustics_cpu_ray_trace_range(
 #define AC_TW_HALF_TOTAL 4105u
 #define AC_TW_DST_TOTAL 8192u
 
+#define AC_PE_AUTO_CPU_MAX_WORK 131072ull
+#define AC_PE_AUTO_CPU_MAX_NZ 256u
 #define AC_HETERO_CAL_CALLS 5u
 #define AC_HETERO_WINDOW 64u
 #define AC_HETERO_ALONE_TICK 32u
@@ -6573,7 +6575,19 @@ bm_status bm_gpu_acoustics_underwater_pe_f32(
 
     bm_acoustics_mode eff = ctx->mode;
     if (eff == BM_ACOUSTICS_AUTO) {
-        eff = BM_ACOUSTICS_GPU;
+        // A narrowband PE run is one frequency against a few thousand
+        // depth/range samples, so the CPU engine costs tens of microseconds
+        // where the GPU pays its per-call floor on nothing. The GPU's
+        // parallelism is in the depth dimension, so the total sample count
+        // alone does not separate the engines: at 65536 samples a 128x512 run
+        // is 3.8x faster on the CPU and a 1024x64 run is 1.5x faster on the
+        // GPU. The arm therefore bounds both the sample count and the depth.
+        const uint64_t work = (uint64_t)params->n_freqs *
+                              (uint64_t)params->n_ranges * (uint64_t)params->nz;
+        eff = any_priv || work > AC_PE_AUTO_CPU_MAX_WORK ||
+                      params->nz > AC_PE_AUTO_CPU_MAX_NZ
+                  ? BM_ACOUSTICS_GPU
+                  : BM_ACOUSTICS_CPU;
     }
     if (eff == BM_ACOUSTICS_CPU) {
         return bm_cpu_acoustics_underwater_pe_f32(
