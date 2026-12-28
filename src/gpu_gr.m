@@ -73,6 +73,38 @@ GR_HIDDEN void bm_gr_cpu_hydro_stats(
 #define GR_HETERO_SNAP_RATIO 1.25
 #define GR_HETERO_OH_CAP_NS 80000ull
 
+// AUTO CPU/GPU cut points. These four pillars pay a 70-600 us per-call GPU
+// floor (command-buffer submit plus wait) while the CPU arm runs the same
+// problem in 1-1000 us, so AUTO has to be able to choose the CPU. Each value is
+// the largest measured shape for which the CPU arm beat the GPU (or HETERO)
+// path; beyond it the previous GPU/HETERO arm is kept. See
+// reports/10wh/10wh-aerogr.md for the sweeps.
+//
+// kerr_ray and tov are cut on the item count alone: measured across
+// n_steps 200..16384 and 500..65536 the two engines' step terms move together,
+// so steps are not what decides the route. tov in particular saturates - a
+// 500, 8000 and 65536 step cap all cost the same 8 us on the CPU - because the
+// star converges in far fewer steps than the cap, so n_steps must not appear in
+// its cut.
+// The bounds are set by behaviour at load ~20, not at load ~4. The CPU arm fans
+// out over the core pool, and at load 20 the pool has nothing free, so a wide
+// fan-out waits: tov (256,500) went from a 2x CPU win to a 1.26x CPU loss, pn
+// (32,1024) from 2.9x to 1.42x and kerr (2048,200) from 1.3x to 1.11x. Every cut
+// below only covers rows that still win on the CPU at that load.
+#define GR_AUTO_KERR_MAX_RAYS_CPU 1024u
+#define GR_AUTO_TOV_MAX_STARS_CPU 128u
+#define GR_AUTO_PN_MAX_TEMPLATES_CPU 16u
+// matched_filter is the one pillar the GPU genuinely wins, but not along either
+// axis: the GPU's parallelism comes from templates, so it needs both a large K
+// and a large n_fft. (64,16384) and (256,4096) are the same K*n_fft = 1.05e6 and
+// land on opposite engines (1052 vs 2585 us, and 947 vs 329 us). The CPU is
+// therefore taken for few templates at any length, and for short transforms up
+// to 256 templates. K = 64 at 16384 points is CPU-favourable and still routed to
+// the GPU: catching it needs a third term no load-20 measurement covers.
+#define GR_AUTO_MF_MAX_TEMPLATES_CPU 8u
+#define GR_AUTO_MF_MAX_NFFT_CPU 512u
+#define GR_AUTO_MF_SHORT_TEMPLATES 256u
+
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) snprintf(msg, sz, "%s", text);
@@ -3683,7 +3715,10 @@ bm_status bm_gpu_gr_kerr_ray_f32(
     bm_gr_mode eff = ctx->mode;
     if (eff == BM_GR_AUTO) {
         eff = any_priv ? BM_GR_GPU
-                       : (params->n_rays >= 4096u ? BM_GR_HETERO : BM_GR_GPU);
+                       : (params->n_rays <= GR_AUTO_KERR_MAX_RAYS_CPU
+                              ? BM_GR_CPU
+                              : (params->n_rays >= 4096u ? BM_GR_HETERO
+                                                         : BM_GR_GPU));
     }
     if (eff == BM_GR_CPU) {
         return bm_cpu_gr_kerr_ray_f32(
@@ -4336,7 +4371,10 @@ bm_status bm_gpu_gr_pn_waveform_f32(
     bm_gr_mode eff = ctx->mode;
     if (eff == BM_GR_AUTO) {
         eff = any_priv ? BM_GR_GPU
-                       : (params->n_templates >= 256u ? BM_GR_HETERO : BM_GR_GPU);
+                       : (params->n_templates <= GR_AUTO_PN_MAX_TEMPLATES_CPU
+                              ? BM_GR_CPU
+                              : (params->n_templates >= 256u ? BM_GR_HETERO
+                                                             : BM_GR_GPU));
     }
     if (eff == BM_GR_CPU) {
         return bm_cpu_gr_pn_waveform_f32(
@@ -4779,7 +4817,12 @@ bm_status bm_gpu_gr_matched_filter_f32(
 
     bm_gr_mode eff = ctx->mode;
     if (eff == BM_GR_AUTO) {
-        eff = BM_GR_GPU;
+        eff = (any_priv ||
+               (params->n_templates > GR_AUTO_MF_MAX_TEMPLATES_CPU &&
+                (params->n_fft > GR_AUTO_MF_MAX_NFFT_CPU ||
+                 params->n_templates > GR_AUTO_MF_SHORT_TEMPLATES)))
+                  ? BM_GR_GPU
+                  : BM_GR_CPU;
     }
     if (eff == BM_GR_CPU) {
         return bm_cpu_gr_matched_filter_f32(
@@ -5088,7 +5131,10 @@ bm_status bm_gpu_gr_tov_f32(
     bm_gr_mode eff = ctx->mode;
     if (eff == BM_GR_AUTO) {
         eff = any_priv ? BM_GR_GPU
-                       : (params->n_stars >= 1024u ? BM_GR_HETERO : BM_GR_GPU);
+                       : (params->n_stars <= GR_AUTO_TOV_MAX_STARS_CPU
+                              ? BM_GR_CPU
+                              : (params->n_stars >= 1024u ? BM_GR_HETERO
+                                                          : BM_GR_GPU));
     }
     if (eff == BM_GR_CPU) {
         return bm_cpu_gr_tov_f32(shared_f32_ro(stars_in),
