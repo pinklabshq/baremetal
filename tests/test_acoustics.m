@@ -1455,6 +1455,91 @@ static void test_hw_cross_mode_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
 
+    // 5b. AUTO routing for underwater_pe: a narrowband run is CPU work, a wide
+    //     one is GPU work, and private storage keeps going to the GPU.
+    {
+        uint32_t shapes[2][3] = {{64u, 32u, 1u}, {512u, 512u, 1u}};
+        for (int s = 0; s < 2; s++) {
+            bm_acoustics_underwater_pe_params pp =
+                bm_acoustics_underwater_pe_params_default(
+                    shapes[s][0], shapes[s][1], shapes[s][2], 1.0f, 10.0f,
+                    1500.0f);
+            const uint32_t nz = pp.nz, R = pp.n_ranges, F = pp.n_freqs;
+            const size_t tl_n = (size_t)F * (size_t)R * (size_t)nz;
+            const size_t psi_n = (size_t)F * (size_t)nz * 2u;
+            id<MTLBuffer> fr = mk_sh(dev, (size_t)F * 4u);
+            id<MTLBuffer> cp = mk_sh(dev, (size_t)nz * 4u);
+            id<MTLBuffer> al = mk_sh(dev, (size_t)nz * 4u);
+            id<MTLBuffer> ps = mk_sh(dev, psi_n * 4u);
+            id<MTLBuffer> tl_cpu = mk_sh(dev, tl_n * 4u);
+            id<MTLBuffer> tl_aut = mk_sh(dev, tl_n * 4u);
+            id<MTLBuffer> po_cpu = mk_sh(dev, psi_n * 4u);
+            id<MTLBuffer> po_aut = mk_sh(dev, psi_n * 4u);
+            for (uint32_t f = 0u; f < F; f++) {
+                ((float *)fr.contents)[f] = 50.0f + 10.0f * (float)f;
+            }
+            for (uint32_t j = 0u; j < nz; j++) {
+                ((float *)cp.contents)[j] = 1500.0f;
+                ((float *)al.contents)[j] = 1e-5f;
+            }
+            for (uint32_t f = 0u; f < F; f++) {
+                for (uint32_t j = 0u; j < nz; j++) {
+                    double u = ((double)j - (double)nz / 2.0) / 8.0;
+                    ((float *)ps.contents)[(f * nz + j) * 2u + 0u] =
+                        (float)exp(-0.5 * u * u);
+                    ((float *)ps.contents)[(f * nz + j) * 2u + 1u] = 0.0f;
+                }
+            }
+            memset(tl_cpu.contents, 0, tl_n * 4u);
+            memset(tl_aut.contents, 0, tl_n * 4u);
+            memset(po_cpu.contents, 0, psi_n * 4u);
+            memset(po_aut.contents, 0, psi_n * 4u);
+            bm_acoustics_info ic, ia;
+            memset(&ic, 0, sizeof ic);
+            memset(&ia, 0, sizeof ia);
+            CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                      c_cpu, wrap_b(fr, 0), wrap_b(cp, 0), wrap_b(al, 0),
+                      wrap_b(ps, 0), wrap_b(tl_cpu, 0), wrap_b(po_cpu, 0), &pp,
+                      &ic) == BM_OK);
+            CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                      c_aut, wrap_b(fr, 0), wrap_b(cp, 0), wrap_b(al, 0),
+                      wrap_b(ps, 0), wrap_b(tl_aut, 0), wrap_b(po_aut, 0), &pp,
+                      &ia) == BM_OK);
+            if (nz == 64u) {
+                CHECK(ia.gpu_ns == 0.0 && R == 32u && ia.cpu_items != 0u);
+                CHECK(memcmp(tl_cpu.contents, tl_aut.contents, tl_n * 4u) == 0);
+                CHECK(memcmp(po_cpu.contents, po_aut.contents, psi_n * 4u) == 0);
+            } else {
+                CHECK(ia.gpu_ns > 0.0);
+            }
+        }
+
+        // The CPU arm must never be reached with private storage: at this size
+        // a private output still belongs to the GPU.
+        bm_acoustics_underwater_pe_params pp =
+            bm_acoustics_underwater_pe_params_default(64u, 32u, 1u, 1.0f, 10.0f,
+                                                      1500.0f);
+        id<MTLBuffer> fr = mk_sh(dev, 4u);
+        id<MTLBuffer> cp = mk_sh(dev, 64u * 4u);
+        id<MTLBuffer> ps = mk_sh(dev, 64u * 8u);
+        id<MTLBuffer> tl_priv =
+            [dev newBufferWithLength:32u * 64u * 4u
+                             options:MTLResourceStorageModePrivate];
+        ((float *)fr.contents)[0] = 50.0f;
+        for (uint32_t j = 0u; j < 64u; j++) ((float *)cp.contents)[j] = 1500.0f;
+        for (uint32_t j = 0u; j < 64u; j++) {
+            double u = ((double)j - 32.0) / 8.0;
+            ((float *)ps.contents)[j * 2u + 0u] = (float)exp(-0.5 * u * u);
+            ((float *)ps.contents)[j * 2u + 1u] = 0.0f;
+        }
+        bm_acoustics_info ip;
+        memset(&ip, 0, sizeof ip);
+        CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                  c_aut, wrap_b(fr, 0), wrap_b(cp, 0), nul, wrap_b(ps, 0),
+                  wrap_b(tl_priv, 0), nul, &pp, &ip) == BM_OK);
+        CHECK(ip.gpu_ns > 0.0);
+    }
+
     // 6. Stratified Ray Tracing (3D Munk profile + surface/bottom bounces) parity
     {
         uint32_t nr = 256u, n_steps = 128u, nz = 128u;
