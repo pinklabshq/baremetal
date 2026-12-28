@@ -3344,6 +3344,347 @@ static int test_hw_large_adjoint_and_stiff_reg_paths(id<MTLDevice> dev,
     return 0;
 }
 
+// AUTO routing per integrator: below the measured batch crossover the CPU arm must run
+// and produce the CPU engine's bytes; at and above it the GPU arm must run and produce
+// the GPU engine's bytes. Asserts the route through info.gpu_batch / info.cpu_batch /
+// info.gpu_ns (0.0 when no command buffer ran), never a time.
+static int test_hw_auto_routes(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = {0};
+    bm_gpu_ode *e_gpu = NULL, *e_auto = NULL, *e_cpu = NULL;
+    CHECK(bm_gpu_ode_create((__bridge void *)dev, (__bridge void *)q, BM_ODE_GPU,
+                            &e_gpu, msg, sizeof msg) == BM_OK, "auto route: gpu engine");
+    CHECK(bm_gpu_ode_create((__bridge void *)dev, (__bridge void *)q, BM_ODE_AUTO,
+                            &e_auto, msg, sizeof msg) == BM_OK, "auto route: auto engine");
+    CHECK(bm_gpu_ode_create((__bridge void *)dev, (__bridge void *)q, BM_ODE_CPU,
+                            &e_cpu, msg, sizeof msg) == BM_OK, "auto route: cpu engine");
+
+    const uint32_t small_b = 8u, large_b = 8192u;
+    for (int arm = 0; arm < 2; arm++) {
+        const uint32_t B = arm == 0 ? small_b : large_b;
+        const uint32_t D = 4u;
+        const size_t ybytes = (size_t)B * D * 4u;
+        const size_t pbytes = (size_t)B * 4u * 4u;
+        float *y0 = (float *)malloc(ybytes);
+        float *yc = (float *)malloc(ybytes);
+        float *ya = (float *)malloc(ybytes);
+        float *yg = (float *)malloc(ybytes);
+        float *sp = (float *)malloc(pbytes);
+        CHECK(y0 != NULL && yc != NULL && ya != NULL && yg != NULL && sp != NULL,
+              "auto route: alloc");
+        for (uint32_t i = 0u; i < B; i++) {
+            for (uint32_t d = 0u; d < D; d++)
+                y0[(size_t)i * D + d] = 0.05f * (float)(d + 1u) + 0.01f * (float)(i % 7u);
+            sp[i * 4u + 0u] = 1.0f;
+            sp[i * 4u + 1u] = 0.1f;
+            sp[i * 4u + 2u] = 0.0f;
+            sp[i * 4u + 3u] = 0.0f;
+        }
+
+        // rk45 ------------------------------------------------------------
+        {
+            bm_ode_rk45_params pr = {.batch = B, .dim = D,
+                                     .method = BM_ODE_RK45_DOPRI5,
+                                     .system = BM_ODE_SYS_HARMONIC,
+                                     .mlp_hidden = 0u, .max_steps = 2000u,
+                                     .t0 = 0.0f, .t1 = 1.0f, .h_init = 0.0f,
+                                     .h_min = 1e-6f, .h_max = 0.1f, .rtol = 1e-6f,
+                                     .atol = 1e-8f, .threads = 0u, .flags = 0u};
+            bm_ode_info ci, ai, gi;
+            memset(&ci, 0, sizeof ci);
+            memset(&ai, 0, sizeof ai);
+            memset(&gi, 0, sizeof gi);
+            CHECK(bm_cpu_ode_rk45_f32(y0, sp, NULL, yc, NULL, NULL, NULL, &pr, &ci) ==
+                      BM_OK, "rk45 auto route: cpu ref B=%u", B);
+            id<MTLBuffer> by0 = make_shared(dev, ybytes, y0);
+            id<MTLBuffer> bsp = make_shared(dev, pbytes, sp);
+            id<MTLBuffer> bya = make_shared(dev, ybytes, NULL);
+            CHECK(by0 != nil && bsp != nil && bya != nil, "rk45 auto route: bufs");
+            CHECK(bm_gpu_ode_rk45_f32(e_auto, (__bridge void *)by0,
+                                      (__bridge void *)bsp, NULL,
+                                      (__bridge void *)bya, NULL, NULL, NULL, &pr,
+                                      &ai) == BM_OK, "rk45 auto route: auto B=%u", B);
+            memcpy(ya, bya.contents, ybytes);
+            if (arm == 0) {
+                CHECK(ai.gpu_batch == 0u && ai.cpu_batch == B,
+                      "rk45 AUTO must use the CPU arm at batch %u (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                CHECK(ai.gpu_ns == 0.0,
+                      "rk45 AUTO CPU arm must not run a command buffer");
+                CHECK(memcmp(ya, yc, ybytes) == 0,
+                      "rk45 AUTO CPU arm must match the CPU engine");
+            } else {
+                CHECK(ai.gpu_batch == B,
+                      "rk45 AUTO must use the GPU arm at batch %u (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                id<MTLBuffer> byg = make_shared(dev, ybytes, NULL);
+                CHECK(byg != nil, "rk45 auto route: gpu out buf");
+                id<MTLBuffer> bg0 = make_shared(dev, ybytes, y0);
+                CHECK(bg0 != nil, "rk45 auto route: gpu in buf");
+                CHECK(bm_gpu_ode_rk45_f32(e_gpu, (__bridge void *)bg0,
+                                          (__bridge void *)bsp, NULL,
+                                          (__bridge void *)byg, NULL, NULL, NULL, &pr,
+                                          &gi) == BM_OK,
+                      "rk45 auto route: gpu ref B=%u", B);
+                memcpy(yg, byg.contents, ybytes);
+                CHECK(memcmp(ya, yg, ybytes) == 0,
+                      "rk45 AUTO GPU arm must match the GPU engine");
+            }
+        }
+
+        // stiff -----------------------------------------------------------
+        {
+            bm_ode_stiff_params ps = {.batch = B, .dim = D,
+                                      .method = BM_ODE_STIFF_ROS4,
+                                      .system = BM_ODE_STIFF_CHAIN,
+                                      .max_steps = 2000u, .newton_iters = 0u,
+                                      .t0 = 0.0f, .t1 = 1.0f, .h_init = 0.0f,
+                                      .h_min = 1e-6f, .h_max = 0.1f, .rtol = 1e-6f,
+                                      .atol = 1e-8f, .threads = 0u, .flags = 0u};
+            for (uint32_t i = 0u; i < B; i++) {
+                sp[i * 4u + 0u] = 0.5f;
+                sp[i * 4u + 1u] = 1.0f;
+                sp[i * 4u + 2u] = 0.1f;
+            }
+            bm_ode_info ci, ai, gi;
+            memset(&ci, 0, sizeof ci);
+            memset(&ai, 0, sizeof ai);
+            memset(&gi, 0, sizeof gi);
+            CHECK(bm_cpu_ode_stiff_f32(y0, sp, yc, NULL, NULL, NULL, &ps, &ci) == BM_OK,
+                  "stiff auto route: cpu ref B=%u", B);
+            id<MTLBuffer> by0 = make_shared(dev, ybytes, y0);
+            id<MTLBuffer> bsp = make_shared(dev, pbytes, sp);
+            id<MTLBuffer> bya = make_shared(dev, ybytes, NULL);
+            CHECK(by0 != nil && bsp != nil && bya != nil, "stiff auto route: bufs");
+            CHECK(bm_gpu_ode_stiff_f32(e_auto, (__bridge void *)by0,
+                                       (__bridge void *)bsp, (__bridge void *)bya,
+                                       NULL, NULL, NULL, &ps, &ai) == BM_OK,
+                  "stiff auto route: auto B=%u", B);
+            memcpy(ya, bya.contents, ybytes);
+            if (arm == 0) {
+                CHECK(ai.gpu_batch == 0u && ai.cpu_batch == B,
+                      "stiff AUTO must use the CPU arm at batch %u (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                CHECK(ai.gpu_ns == 0.0,
+                      "stiff AUTO CPU arm must not run a command buffer");
+                CHECK(memcmp(ya, yc, ybytes) == 0,
+                      "stiff AUTO CPU arm must match the CPU engine");
+            } else {
+                CHECK(ai.gpu_batch == B,
+                      "stiff AUTO must use the GPU arm at batch %u (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                id<MTLBuffer> byg = make_shared(dev, ybytes, NULL);
+                id<MTLBuffer> bg0 = make_shared(dev, ybytes, y0);
+                CHECK(byg != nil && bg0 != nil, "stiff auto route: gpu bufs");
+                CHECK(bm_gpu_ode_stiff_f32(e_gpu, (__bridge void *)bg0,
+                                           (__bridge void *)bsp,
+                                           (__bridge void *)byg, NULL, NULL, NULL, &ps,
+                                           &gi) == BM_OK,
+                      "stiff auto route: gpu ref B=%u", B);
+                memcpy(yg, byg.contents, ybytes);
+                CHECK(memcmp(ya, yg, ybytes) == 0,
+                      "stiff AUTO GPU arm must match the GPU engine");
+            }
+        }
+
+        // adjoint ---------------------------------------------------------
+        {
+            const uint32_t hid = 8u;
+            const size_t nw = bm_ode_mlp_weight_count(D, hid);
+            float *mw = (float *)malloc(nw * 4u);
+            float *dw = (float *)malloc(nw * 4u);
+            float *tgt = (float *)malloc(ybytes);
+            CHECK(mw != NULL && dw != NULL && tgt != NULL, "adjoint auto route: alloc");
+            for (size_t i = 0u; i < nw; i++)
+                mw[i] = 0.02f * (float)((int)(i % 17u) - 8);
+            for (size_t i = 0u; i < (size_t)B * D; i++) tgt[i] = 0.1f;
+            bm_ode_adjoint_params pa = {.batch = B, .dim = D, .hidden_dim = hid,
+                                        .n_steps = 64u,
+                                        .scheme = BM_ODE_ADJOINT_RK4,
+                                        .t0 = 0.0f, .t1 = 1.0f, .threads = 0u,
+                                        .flags = 0u};
+            float loss = 0.0f;
+            bm_ode_info ci, ai, gi;
+            memset(&ci, 0, sizeof ci);
+            memset(&ai, 0, sizeof ai);
+            memset(&gi, 0, sizeof gi);
+            CHECK(bm_cpu_ode_adjoint_f32(y0, tgt, mw, yc, NULL, dw, &loss, &pa, &ci) ==
+                      BM_OK, "adjoint auto route: cpu ref B=%u", B);
+            id<MTLBuffer> by0 = make_shared(dev, ybytes, y0);
+            id<MTLBuffer> btgt = make_shared(dev, ybytes, tgt);
+            id<MTLBuffer> bw = make_shared(dev, nw * 4u, mw);
+            id<MTLBuffer> bya = make_shared(dev, ybytes, NULL);
+            id<MTLBuffer> bdw = make_shared(dev, nw * 4u, NULL);
+            CHECK(by0 != nil && btgt != nil && bw != nil && bya != nil && bdw != nil,
+                  "adjoint auto route: bufs");
+            CHECK(bm_gpu_ode_adjoint_f32(e_auto, (__bridge void *)by0,
+                                         (__bridge void *)btgt, (__bridge void *)bw,
+                                         (__bridge void *)bya, NULL,
+                                         (__bridge void *)bdw, NULL, &pa, &ai) == BM_OK,
+                  "adjoint auto route: auto B=%u", B);
+            memcpy(ya, bya.contents, ybytes);
+            if (arm == 0) {
+                CHECK(ai.gpu_batch == 0u && ai.cpu_batch == B,
+                      "adjoint AUTO must use the CPU arm at batch %u (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                CHECK(ai.gpu_ns == 0.0,
+                      "adjoint AUTO CPU arm must not run a command buffer");
+                CHECK(memcmp(ya, yc, ybytes) == 0,
+                      "adjoint AUTO CPU arm must match the CPU engine");
+            } else {
+                CHECK(ai.gpu_batch == B,
+                      "adjoint AUTO must use the GPU arm at batch %u (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                id<MTLBuffer> byg = make_shared(dev, ybytes, NULL);
+                id<MTLBuffer> bg0 = make_shared(dev, ybytes, y0);
+                id<MTLBuffer> bdw2 = make_shared(dev, nw * 4u, NULL);
+                CHECK(byg != nil && bg0 != nil && bdw2 != nil,
+                      "adjoint auto route: gpu bufs");
+                CHECK(bm_gpu_ode_adjoint_f32(e_gpu, (__bridge void *)bg0,
+                                             (__bridge void *)btgt,
+                                             (__bridge void *)bw,
+                                             (__bridge void *)byg, NULL,
+                                             (__bridge void *)bdw2, NULL, &pa,
+                                             &gi) == BM_OK,
+                      "adjoint auto route: gpu ref B=%u", B);
+                memcpy(yg, byg.contents, ybytes);
+                CHECK(memcmp(ya, yg, ybytes) == 0,
+                      "adjoint AUTO GPU arm must match the GPU engine");
+            }
+            free(mw);
+            free(dw);
+            free(tgt);
+        }
+
+        // sde -------------------------------------------------------------
+        {
+            const size_t covbytes = (size_t)D * D * 4u;
+            float *cov = (float *)malloc(covbytes);
+            float *mean_c = (float *)malloc((size_t)D * 4u);
+            float *mean_g = (float *)malloc((size_t)D * 4u);
+            CHECK(cov != NULL && mean_c != NULL && mean_g != NULL,
+                  "sde auto route: alloc");
+            memset(mean_c, 0, (size_t)D * 4u);
+            memset(mean_g, 0, (size_t)D * 4u);
+            for (uint32_t i = 0u; i < B; i++) {
+                sp[i * 4u + 0u] = 0.05f;
+                sp[i * 4u + 1u] = 0.2f;
+                sp[i * 4u + 2u] = 0.0f;
+                sp[i * 4u + 3u] = 0.0f;
+            }
+            bm_ode_sde_params pd = {.n_paths = B, .dim = D, .n_steps = 64u,
+                                    .scheme = BM_ODE_SDE_MILSTEIN,
+                                    .system = BM_ODE_SDE_GBM, .t0 = 0.0f,
+                                    .t1 = 1.0f, .seed = 12345ull, .threads = 0u,
+                                    .flags = 0u};
+            bm_ode_info ci, ai, gi;
+            memset(&ci, 0, sizeof ci);
+            memset(&ai, 0, sizeof ai);
+            memset(&gi, 0, sizeof gi);
+            CHECK(bm_cpu_ode_sde_f32(y0, sp, yc, mean_c, cov, &pd, &ci) == BM_OK,
+                  "sde auto route: cpu ref B=%u", B);
+            id<MTLBuffer> by0 = make_shared(dev, ybytes, y0);
+            id<MTLBuffer> bsp = make_shared(dev, pbytes, sp);
+            id<MTLBuffer> bya = make_shared(dev, ybytes, NULL);
+            id<MTLBuffer> bcov = make_shared(dev, covbytes, NULL);
+            id<MTLBuffer> bmean = make_shared(dev, (size_t)D * 4u, mean_g);
+            CHECK(by0 != nil && bsp != nil && bya != nil && bcov != nil &&
+                      bmean != nil,
+                  "sde auto route: bufs");
+            CHECK(bm_gpu_ode_sde_f32(e_auto, (__bridge void *)by0,
+                                     (__bridge void *)bsp, (__bridge void *)bya,
+                                     (__bridge void *)bmean, (__bridge void *)bcov,
+                                     &pd, &ai) == BM_OK,
+                  "sde auto route: auto B=%u", B);
+            memcpy(ya, bya.contents, ybytes);
+            if (arm == 0) {
+                CHECK(ai.gpu_batch == 0u && ai.cpu_batch == B,
+                      "sde AUTO must use the CPU arm at %u paths (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                CHECK(ai.gpu_ns == 0.0,
+                      "sde AUTO CPU arm must not run a command buffer");
+                CHECK(memcmp(ya, yc, ybytes) == 0,
+                      "sde AUTO CPU arm must match the CPU engine");
+            } else {
+                CHECK(ai.gpu_batch == B,
+                      "sde AUTO must use the GPU arm at %u paths (gpu_batch=%u)", B,
+                      ai.gpu_batch);
+                id<MTLBuffer> byg = make_shared(dev, ybytes, NULL);
+                id<MTLBuffer> bg0 = make_shared(dev, ybytes, y0);
+                id<MTLBuffer> bcov2 = make_shared(dev, covbytes, NULL);
+                id<MTLBuffer> bmean2 = make_shared(dev, (size_t)D * 4u, mean_g);
+                CHECK(byg != nil && bg0 != nil && bcov2 != nil && bmean2 != nil,
+                      "sde auto route: gpu bufs");
+                CHECK(bm_gpu_ode_sde_f32(e_gpu, (__bridge void *)bg0,
+                                         (__bridge void *)bsp,
+                                         (__bridge void *)byg,
+                                         (__bridge void *)bmean2,
+                                         (__bridge void *)bcov2, &pd, &gi) == BM_OK,
+                      "sde auto route: gpu ref B=%u", B);
+                memcpy(yg, byg.contents, ybytes);
+                CHECK(memcmp(ya, yg, ybytes) == 0,
+                      "sde AUTO GPU arm must match the GPU engine");
+            }
+            free(cov); free(mean_c); free(mean_g);
+        }
+
+        free(y0); free(yc); free(ya); free(yg); free(sp);
+    }
+
+    // 7. Adjoint dim floor. Its CPU arm starts at dim 26: below that the GPU arm is
+    // faster once the machine is saturated, and a dim >= 32 stiff exclusion cannot fire
+    // at all (see the comment on ODE_AUTO_ADJOINT_CPU_MIN_DIM).
+    {
+        const uint32_t hid = 8u, Nt = 64u;
+        // dim 16 is below the adjoint floor, dim 30 is above it; both stay under the
+        // batch*dim < 4096 work cut.
+        const uint32_t dims[2] = {16u, 30u};
+        const int want_cpu[2] = {0, 1};
+        for (int k = 0; k < 2; k++) {
+            const uint32_t B = 128u, D = dims[k];
+            const size_t ybytes = (size_t)B * D * 4u;
+            const size_t nw = bm_ode_mlp_weight_count(D, hid);
+            float *y0 = (float *)calloc(ybytes, 1u);
+            float *tgt = (float *)calloc(ybytes, 1u);
+            float *mw = (float *)calloc(nw * 4u, 1u);
+            CHECK(y0 != NULL && tgt != NULL && mw != NULL, "adjoint dim rule: alloc");
+            bm_ode_adjoint_params pa = {.batch = B, .dim = D, .hidden_dim = hid,
+                                        .n_steps = Nt,
+                                        .scheme = BM_ODE_ADJOINT_RK4,
+                                        .t0 = 0.0f, .t1 = 1.0f, .threads = 0u};
+            id<MTLBuffer> by0 = make_shared(dev, ybytes, y0);
+            id<MTLBuffer> btgt = make_shared(dev, ybytes, tgt);
+            id<MTLBuffer> bw = make_shared(dev, nw * 4u, mw);
+            id<MTLBuffer> bya = make_shared(dev, ybytes, NULL);
+            id<MTLBuffer> bdw = make_shared(dev, nw * 4u, NULL);
+            bm_ode_info ai;
+            memset(&ai, 0, sizeof ai);
+            CHECK(bm_gpu_ode_adjoint_f32(e_auto, (__bridge void *)by0,
+                                         (__bridge void *)btgt, (__bridge void *)bw,
+                                         (__bridge void *)bya, NULL,
+                                         (__bridge void *)bdw, NULL, &pa, &ai) == BM_OK,
+                  "adjoint dim rule: run dim %u", D);
+            if (want_cpu[k]) {
+                CHECK(ai.gpu_batch == 0u && ai.cpu_batch == B,
+                      "adjoint AUTO must use the CPU arm at dim %u (gpu_batch=%u)", D,
+                      ai.gpu_batch);
+            } else {
+                CHECK(ai.gpu_batch == B,
+                      "adjoint AUTO must use the GPU arm at dim %u (gpu_batch=%u)", D,
+                      ai.gpu_batch);
+            }
+            free(y0);
+            free(tgt);
+            free(mw);
+        }
+    }
+
+    bm_gpu_ode_free(e_gpu);
+    bm_gpu_ode_free(e_auto);
+    bm_gpu_ode_free(e_cpu);
+    return 0;
+}
+
 static int run_hw_suite(void)
 {
     @autoreleasepool {
@@ -3362,6 +3703,7 @@ static int run_hw_suite(void)
         if (test_hw_hetero_extreme_splits_and_recal(dev, q) != 0) return 1;
         if (test_hw_single_cb_chaining_and_canaries(dev, q) != 0) return 1;
         if (test_hw_4caller_shared_handle_tsan(dev, q) != 0) return 1;
+        if (test_hw_auto_routes(dev, q) != 0) return 1;
     }
     printf("ode_hw: all checks passed\n");
     return 0;
