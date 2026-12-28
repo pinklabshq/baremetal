@@ -70,6 +70,11 @@ BM_CONDMAT_HIDDEN bm_status bm_condmat_cpu_bdg_range(
 #define CM_HETERO_MIN_FRAC 0.15
 #define CM_HETERO_MAX_FRAC 0.98
 #define CM_HETERO_HYSTERESIS 0.03
+#define CM_HETERO_SPLIT_TOL 1.25
+#define CM_HETERO_GPU_SPLIT_TOL 1.05
+#define CM_HETERO_ARM_TIE 1.75
+#define CM_HETERO_AUDIT1 8u
+#define CM_HETERO_AUDIT2 16u
 #define CM_HETERO_RATE_ALPHA 0.50
 #define CM_HETERO_SNAP_RATIO 1.25
 #define CM_HETERO_OH_CAP_NS 80000ull
@@ -4549,6 +4554,7 @@ typedef enum cm_hop_id {
 typedef struct cm_hetero_track {
     uint64_t key;
     uint32_t calls;
+    uint32_t audit_arm;
     double frac;
     double gpu_rate;
     double cpu_rate;
@@ -4605,6 +4611,30 @@ static cm_hetero_track *hetero_find_locked(bm_gpu_condmat *ctx, uint32_t op,
     return &tbl[idx];
 }
 
+// The cheaper of the two arms alone, or 0 when neither has been measured. An arm
+// whose whole run is slower than this cannot help any split of the two.
+static double hetero_best_arm_ns(const cm_hetero_track *tr)
+{
+    double best = 0.0;
+    if (tr->cpu_alone_ns > 0.0) best = tr->cpu_alone_ns;
+    if (tr->gpu_alone_ns > 0.0 && (best <= 0.0 || tr->gpu_alone_ns < best)) {
+        best = tr->gpu_alone_ns;
+    }
+    return best;
+}
+
+// The split that makes the two arms finish together, from the whole-input times
+// already measured. A split can only beat the faster arm near the point where
+// both arms finish at the same moment, so that is the one split worth measuring.
+static double hetero_equal_frac(const cm_hetero_track *tr, double fallback)
+{
+    if (tr->cpu_alone_ns <= 0.0 || tr->gpu_alone_ns <= 0.0) return fallback;
+    double f = tr->cpu_alone_ns / (tr->cpu_alone_ns + tr->gpu_alone_ns);
+    if (f <= 0.0) return fallback;
+    if (f > CM_HETERO_MAX_FRAC) f = CM_HETERO_MAX_FRAC;
+    return f;
+}
+
 static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
                                  double init_frac, int *is_probe_out,
                                  int *has_override_out)
@@ -4622,55 +4652,55 @@ static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
     uint32_t c = tr->calls++;
     double f = tr->frac;
     int cpu_strong = (tr->gpu_rate > 0.0 && tr->cpu_rate >= 0.35 * tr->gpu_rate);
-    if (c == 0u || c == 1u) {
-        *is_probe_out = 0;
-        f = init_frac;
-    } else if (c == 2u) {
-        if (tr->split_wall_ns <= 0.0 && tr->gpu_alone_ns > 0.0 &&
-            tr->cpu_alone_ns <= 0.0 && cpu_strong) {
-            *is_probe_out = 2;
-            f = 0.0;
-        } else {
-            *is_probe_out = 1;
-            f = tr->frac;
-        }
+    // Measure the two arms before trusting any split, cheapest first. The
+    // record keeps the better of the two samples of each arm, so neither arm is
+    // judged by its cold start: the first GPU call of a shape compiles the
+    // pipeline, the first CPU call spins the pool up. A fifth call measures the
+    // split of them, which is the only way to see a split beat both arms.
+    if (c == 0u) {
+        *is_probe_out = 2;
+        f = 0.0;
+    } else if (c == 1u || c == 2u) {
+        *is_probe_out = 2;
+        f = 1.0;
     } else if (c == 3u) {
-        if (tr->split_wall_ns <= 0.0 && tr->gpu_alone_ns > 0.0 &&
-            tr->cpu_alone_ns > 0.0) {
-            *is_probe_out = 0;
-            f = tr->frac;
-        } else if (tr->frac >= 0.72 || !cpu_strong) {
-            *is_probe_out = 2;
-            f = 1.0;
-        } else if (tr->frac > 0.0 && tr->frac <= 0.20) {
-            *is_probe_out = 2;
-            f = 0.0;
-        } else {
-            *is_probe_out = 1;
-            f = tr->frac;
-        }
+        *is_probe_out = 2;
+        f = 0.0;
     } else if (c == 4u) {
         *is_probe_out = 1;
-        f = tr->frac;
+        f = hetero_equal_frac(tr, init_frac);
     } else if (c == 5u) {
-        if (tr->gpu_alone_ns <= 0.0 && tr->frac > 0.0 && tr->frac < 1.0 &&
-            (tr->frac >= 0.72 || !cpu_strong)) {
-            *is_probe_out = 2;
-            f = 1.0;
-        } else {
+        // The split pays the same cold-start penalty the arms do: its first run
+        // of a shape warms the CPU pool's partial-range path, so it looks far
+        // worse than it settles at. Sample it twice when it is still close
+        // enough to the winning arm to matter, and let the record keep the
+        // better of the two. Only a split that could still win earns the second
+        // call: re-sampling one that is already 1.9x behind costs a whole input
+        // on the rows where the GPU wins outright, which is 128x32x2 and
+        // 64x32x2 at load 60 where every probe is a real call.
+        double best = hetero_best_arm_ns(tr);
+        if (tr->split_wall_ns > 0.0 && best > 0.0 &&
+            tr->split_wall_ns * CM_HETERO_SPLIT_TOL <= best) {
             *is_probe_out = 1;
-            f = tr->frac;
+            f = hetero_equal_frac(tr, init_frac);
         }
     } else if (c == CM_HETERO_CAL_CALLS - 1u) {
         *is_probe_out = 1;
         f = tr->frac;
     } else if ((c & (CM_HETERO_WINDOW - 1u)) == 0u) {
-        *is_probe_out = 1;
         if (tr->split_wall_ns <= 0.0) {
+            *is_probe_out = 1;
             f = (f <= 0.0) ? 1.0 : (cpu_strong ? 0.0 : 1.0);
         } else if (f <= 0.0) {
-            f = CM_HETERO_MIN_FRAC;
+            // Refreshing the arm this fraction committed to lets the record
+            // below move the fraction when the machine has got busier.
+            *is_probe_out = 2;
+            f = 0.0;
         } else if (f >= 1.0) {
+            *is_probe_out = 2;
+            f = 1.0;
+        } else {
+            *is_probe_out = 1;
             double pf = init_frac;
             if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
                 pf = tr->gpu_rate / (tr->gpu_rate + tr->cpu_rate);
@@ -4687,8 +4717,30 @@ static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
             } else if (f > 0.0 && f <= 0.20 && cpu_strong) {
                 *is_probe_out = 2;
                 f = 0.0;
+            } else {
+                // An interior split is refreshed every window, but the arm it has
+                // to beat is not: without this a split measured on an idle machine
+                // keeps winning after the machine has got busy, which is worth
+                // 1.3x on bands 33x32x4 under 12 spinners. Measure the competitor
+                // alone here so the record can move the fraction back to it.
+                *is_probe_out = 2;
+                f = (tr->cpu_alone_ns > 0.0 &&
+                     (tr->gpu_alone_ns <= 0.0 ||
+                      tr->cpu_alone_ns <= tr->gpu_alone_ns)) ? 0.0 : 1.0;
             }
         }
+    } else if ((c == CM_HETERO_AUDIT1 || c == CM_HETERO_AUDIT2) &&
+               (f <= 0.0 || f >= 1.0)) {
+        // A fraction committed to one arm on its first two samples dies with the
+        // process, and those two samples can be taken while the machine is busy:
+        // a GPU-alone sample 3x its steady cost turns bands 33x32x4 into CPU-only
+        // for the rest of the run, which is 40% slower than the GPU. Re-measure
+        // one arm here and the other one call later, alternating, so the record's
+        // best-of sample rule can bring the fraction back. Only a committed
+        // fraction is audited: a real split is already smoothed by the rates.
+        *is_probe_out = 2;
+        f = (tr->audit_arm & 1u) ? 1.0 : 0.0;
+        tr->audit_arm++;
     }
     pthread_mutex_unlock(&ctx->cal_lock);
     return f;
@@ -4785,14 +4837,65 @@ static void hetero_record(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
     }
     if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
         double nf = tr->gpu_rate / (tr->gpu_rate + tr->cpu_rate);
-        if (nf < CM_HETERO_MIN_FRAC) nf = CM_HETERO_MIN_FRAC;
-        if (nf > CM_HETERO_MAX_FRAC) nf = CM_HETERO_MAX_FRAC;
-        if (tr->gpu_alone_ns > 0.0 &&
-            tr->gpu_alone_ns < wall_ns * (1.0 - CM_HETERO_HYSTERESIS)) {
-            tr->frac = 1.0;
-        } else if (tr->cpu_alone_ns > 0.0 &&
-                   tr->cpu_alone_ns < wall_ns * (1.0 - CM_HETERO_HYSTERESIS)) {
+        // Decide from the whole-input times, not the per-item rates. An arm
+        // whose whole run is slower than the other arm's cannot help any split
+        // whatever its per-item rate says: on a floor-dominated GPU the rate
+        // measured over a small share looks excellent while the floor alone
+        // already costs more than the winning arm's whole run. Pick the
+        // cheapest thing actually measured, and express it as a fraction of 0
+        // or 1 rather than clamping it into a band.
+        double best = hetero_best_arm_ns(tr);
+        int best_arm = 0;   // 0 = split, 1 = CPU alone, 2 = GPU alone
+        if (tr->cpu_alone_ns > 0.0 &&
+            (tr->gpu_alone_ns <= 0.0 || tr->cpu_alone_ns <= tr->gpu_alone_ns)) {
+            best_arm = 1;
+        } else if (tr->gpu_alone_ns > 0.0) {
+            best_arm = 2;
+        }
+        // Decide the arms first, and only then let a split displace the winner.
+        // An arm has to beat the other arm by a wide margin to take the whole
+        // call. Closer than this the choice turns on two cold samples and the row
+        // has nothing to gain: on chern 32 sweeps the split planner cannot produce
+        // an interior split at all, so the call is binary, and the GPU-alone
+        // sample reads up to 1.6x the steady cost of the same GPU work, which
+        // measures the CPU 1.62x ahead of the GPU where the two are level. A tie
+        // keeps the GPU, which is where init_frac >= 0.5 sends every condmat op on
+        // the first call, which is base's route for a floor-dominated op, and which
+        // is the arm that survives CPU contention. Every row this leaves able to
+        // move to one arm wins by 2.7x or more.
+        if (best_arm != 0 && tr->cpu_alone_ns > 0.0 && tr->gpu_alone_ns > 0.0) {
+            double lo = fmin(tr->cpu_alone_ns, tr->gpu_alone_ns);
+            double hi = fmax(tr->cpu_alone_ns, tr->gpu_alone_ns);
+            if (hi <= lo * CM_HETERO_ARM_TIE) best_arm = 2;
+        }
+        // A split buys overlap that neither arm alone can have, so it can still be
+        // the right answer where the arms are level — on bands 16x32x4 the
+        // converged split is 1,240 us against 1,714 us for the GPU alone. But it
+        // has to beat the chosen arm outright to take the call: keeping a split
+        // that merely ties is what base already does on bands 33x32x4 and 64x32x2,
+        // where its planner puts every item on the GPU (gi = 33/64, ci = 0), so a
+        // split that measures level with GPU-alone there is worse than base. Under
+        // CPU contention it is much worse, because the CPU share of a split is the
+        // part that slows down while GPU-alone is untouched: at load 28 a 20/13
+        // split of bands 33x32x4 reads 1,750 us against 1,350 us for GPU-alone.
+        // The window tick re-measures the losing arm so the choice can follow load.
+        if (best > 0.0 && tr->split_wall_ns > 0.0) {
+            double tol = (best_arm == 2) ? CM_HETERO_GPU_SPLIT_TOL
+                                         : CM_HETERO_SPLIT_TOL;
+            if (tr->split_wall_ns * tol <= best) best_arm = 0;
+        }
+        if (best_arm == 1) {
             tr->frac = 0.0;
+        } else if (best_arm == 2) {
+            tr->frac = 1.0;
+        } else if (nf < CM_HETERO_MIN_FRAC) {
+            // Past the floor the estimate is dominated by the CPU, so do not
+            // park at MIN_FRAC: hand the whole call to the CPU.
+            tr->frac = (nf < 0.5 * CM_HETERO_MIN_FRAC) ? 0.0 : CM_HETERO_MIN_FRAC;
+        } else if (nf > CM_HETERO_MAX_FRAC) {
+            tr->frac = (nf > 0.5 * (1.0 + CM_HETERO_MAX_FRAC))
+                           ? 1.0
+                           : CM_HETERO_MAX_FRAC;
         } else if (fabs(nf - tr->frac) >= CM_HETERO_HYSTERESIS) {
             tr->frac = nf;
         }
