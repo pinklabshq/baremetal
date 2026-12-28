@@ -1614,25 +1614,33 @@ static int sdot_reference(uint32_t n, int per, uint64_t seed)
     return 0;
 }
 
+// Sites of seed 610 in a box of side 1, with mass peaked around the z axis.
+static float *sdot_problem(uint32_t n, float **mass)
+{
+    const float L[3] = {1.0f, 1.0f, 1.0f};
+    uint64_t s = 610u;
+    float *pts = rand_sites(n, L, &s);
+    float *m = fnew(n);
+    double ms = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        const double x = pts[3u * i] - 0.5, y = pts[3u * i + 1u] - 0.5;
+        m[i] = (float)(1.0 + 2.0 * exp(-8.0 * (x * x + y * y)));
+        ms += m[i];
+    }
+    for (uint32_t i = 0u; i < n; i++) m[i] = (float)(m[i] / ms);
+    *mass = m;
+    return pts;
+}
+
 static int test_sdot(void)
 {
     if (sdot_reference(120u, 0, 600u)) return 1;
     if (sdot_reference(120u, 1, 601u)) return 1;
-    // A larger solve: convergence, threads bit-identical, and the weights
-    // passed in as a start.
+    // A larger solve: convergence and the weights passed in as a start.
     const uint32_t n = 20000u;
-    const float L[3] = {1.0f, 1.0f, 1.0f};
-    uint64_t s = 610u;
-    float *pts = rand_sites(n, L, &s);
-    float *mass = fnew(n);
-    double ms = 0.0;
-    for (uint32_t i = 0u; i < n; i++) {
-        const double x = pts[3u * i] - 0.5, y = pts[3u * i + 1u] - 0.5;
-        mass[i] = (float)(1.0 + 2.0 * exp(-8.0 * (x * x + y * y)));
-        ms += mass[i];
-    }
-    for (uint32_t i = 0u; i < n; i++) mass[i] = (float)(mass[i] / ms);
-    float *w0 = fnew(n), *w1 = fnew(n), *v0 = fnew(n), *v1 = fnew(n);
+    float *mass;
+    float *pts = sdot_problem(n, &mass);
+    float *w0 = fnew(n), *v0 = fnew(n);
     bm_voronoi_sdot_params sp = {{1.0f, 1.0f, 1.0f}, BM_VORONOI_FLAG_PERIODIC,
                                  30u, 400u, 1e-5f, 1e-4f, 0u};
     bm_voronoi_info in;
@@ -1640,17 +1648,31 @@ static int test_sdot(void)
               in.events == 1u && in.residual <= 1e-5f && in.totals[1] < 1e-3,
           "sdot large: events %u residual %g maxrel %g", in.events,
           in.residual, in.totals[1]);
-    sp.threads = 1u;
-    CHECK(bm_cpu_voronoi_sdot3d_f32(n, pts, mass, w1, v1, &sp, NULL) == BM_OK,
-          "sdot one thread");
-    CHECK(memcmp(w0, w1, n * 4u) == 0 && memcmp(v0, v1, n * 4u) == 0,
-          "sdot threads bit-identical");
     // Restarting from the solution takes no Newton step.
-    sp.threads = 0u;
-    CHECK(bm_cpu_voronoi_sdot3d_f32(n, pts, mass, w1, NULL, &sp, &in) ==
+    CHECK(bm_cpu_voronoi_sdot3d_f32(n, pts, mass, w0, NULL, &sp, &in) ==
                   BM_OK &&
               in.iterations == 0u && in.events == 1u,
           "sdot warm start: %u steps", in.iterations);
+    free(pts);
+    free(mass);
+    free(w0);
+    free(v0);
+    // Threads bit-identical to one thread. 5,000 sites still start one
+    // worker per P-core, sharing 79 chunks of cells.
+    const uint32_t m = 5000u;
+    pts = sdot_problem(m, &mass);
+    w0 = fnew(m);
+    v0 = fnew(m);
+    float *w1 = fnew(m), *v1 = fnew(m);
+    CHECK(bm_cpu_voronoi_sdot3d_f32(m, pts, mass, w0, v0, &sp, &in) == BM_OK &&
+              in.events == 1u && in.residual <= 1e-5f && in.totals[1] < 1e-3,
+          "sdot threads: events %u residual %g maxrel %g", in.events,
+          in.residual, in.totals[1]);
+    sp.threads = 1u;
+    CHECK(bm_cpu_voronoi_sdot3d_f32(m, pts, mass, w1, v1, &sp, NULL) == BM_OK,
+          "sdot one thread");
+    CHECK(memcmp(w0, w1, m * 4u) == 0 && memcmp(v0, v1, m * 4u) == 0,
+          "sdot threads bit-identical");
     free(pts);
     free(mass);
     free(w0);
