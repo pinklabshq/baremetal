@@ -47,6 +47,49 @@ BG_HIDDEN bm_status bm_bigint_cpu_is_prime_range(
 #define BG_NTT_MAX_LOCAL 4096u
 #define BG_SUM_BYTES ((size_t)BM_BIGINT_SUMMARY_WORDS * sizeof(uint32_t))
 
+// AUTO's CPU arm for mul_u32. The GPU engine pays for three-prime NTTs, so a
+// product whose smaller operand fits the CPU engine's schoolbook window
+// (src/cpu_bigint.c: BG_SCHOOLBOOK_MAX_MIN / n_out <= 128) is always cheaper on
+// the CPU: 4096x2 limbs over batch 16 costs 2.5 ms on the GPU against 88 us on
+// the CPU, and the all-zero-tail variant 3.7 ms against 59 us.
+//
+// Outside that window the CPU only wins where its NTT is the local one
+// (bg_next_pow2(n_out) <= BG_NTT_MAX_LOCAL) and both operands are of comparable
+// size, either measured band: 2048x2048 over batch 4..16 is 70-130x faster on
+// the CPU, 1024x1024 and 512x512 over large batches 25-43x, while a lopsided
+// product in the same batch*n_a*n_b range (49 or 96 or 512 by 4096) is within 7%
+// either way, and 4096x4096 over batch 2..8 is 1.8-3.3x slower on the CPU.
+// BG_AUTO_SUM_WORK keeps the previous cut's CPU arm untouched, so no shape that
+// already ran on the CPU changes engine.
+#define BG_AUTO_SCHOOLBOOK_MAX_MIN 48u
+#define BG_AUTO_SCHOOLBOOK_MAX_N_OUT 128u
+#define BG_AUTO_SUM_WORK 65536ull
+#define BG_AUTO_SYMMETRY 4ull
+#define BG_AUTO_MAX_CPU_PROD 536870912ull
+// The symmetric band runs on the CPU arm's thread pool, which on a saturated
+// machine waits on helpers that have been descheduled. Measured under 12
+// spinners the band only holds where a single item is long enough to hide the
+// pool dispatch and the call hands the pool few items: 512x512 over batch 64 is
+// 4.2x and 2048x2048 over batch 8..16 is 11-14x faster on the CPU, while
+// 512x512 over batch 256 and 200x200 over batch 4096 are 1.2x and 3.6x slower
+// than the GPU and 256x256 over batch 256 is a tie. So the band asks for at
+// least 2^18 products per item and at most 128 items.
+#define BG_AUTO_BAND_MIN_ITEM 262144ull
+#define BG_AUTO_BAND_MAX_BATCH 128u
+// The schoolbook arm is one short multiply per item on the same pool, so it has
+// the same failure mode at the far end of the batch axis. Measured over 28
+// schoolbook shapes with both arms in the same window at load 5 and under 12
+// spinners, every row that loses is a high-batch row of small items
+// (8x8 and 16x16 over batch 4096 1.2-1.4x, 1x1 over batch 65536 3.0x, 64x64 over
+// batch 4096 1.2x, 32x32 over batch 2048 1.7-2.3x in one pass and ahead in
+// another, so it is left to the GPU), while items of 4096 products or more keep
+// winning up to 2048 items and every row at or below 1024 items wins. So the arm
+// keeps the CPU up to 1024 items, and up to 2048 when one item carries at least
+// 2^12 products.
+#define BG_AUTO_SCHOOLBOOK_MAX_ITEMS 1024u
+#define BG_AUTO_SCHOOLBOOK_BIG_ITEM 4096ull
+#define BG_AUTO_SCHOOLBOOK_MAX_ITEMS_BIG 2048u
+
 #define BG_HETERO_CAL_CALLS 8u
 #define BG_HETERO_WINDOW 64u
 #define BG_HETERO_MIN_FRAC 0.05
@@ -4053,6 +4096,52 @@ static void hetero_tick_cpu_fallback(bm_gpu_bigint *eng, int op, uint64_t key)
     tr->recal = ((tr->calls & (BG_HETERO_WINDOW - 1u)) == 0u) ? 1u : 0u;
 }
 
+// The schoolbook window is one multiply per item on the thread pool: with many
+// small items the pool dispatch, not the arithmetic, is what the call pays for.
+static int schoolbook_prefers_cpu(uint32_t n_a, uint32_t n_b, uint32_t batch)
+{
+    if (batch <= BG_AUTO_SCHOOLBOOK_MAX_ITEMS) {
+        return 1;
+    }
+    const uint64_t item = (uint64_t)n_a * (uint64_t)n_b;
+    return item >= BG_AUTO_SCHOOLBOOK_BIG_ITEM &&
+           batch <= BG_AUTO_SCHOOLBOOK_MAX_ITEMS_BIG;
+}
+
+// 1 when AUTO should run mul_u32 on the CPU instead of the GPU. Keyed on the
+// smaller operand (the CPU engine trims to it), on the total limb count (the old
+// cut) and on the shape of a symmetric product in the CPU's local-NTT band.
+static int mul_auto_prefers_cpu(uint32_t n_a, uint32_t n_b, uint32_t batch)
+{
+    const uint32_t min_n = n_a < n_b ? n_a : n_b;
+    const uint32_t max_n = n_a < n_b ? n_b : n_a;
+    const uint64_t n_out = (uint64_t)n_a + (uint64_t)n_b;
+    if (min_n <= BG_AUTO_SCHOOLBOOK_MAX_MIN ||
+        n_out <= BG_AUTO_SCHOOLBOOK_MAX_N_OUT) {
+        return schoolbook_prefers_cpu(n_a, n_b, batch);
+    }
+    if ((uint64_t)batch * n_out < BG_AUTO_SUM_WORK) {
+        return 1;
+    }
+    if ((uint64_t)min_n * BG_AUTO_SYMMETRY < (uint64_t)max_n) {
+        return 0;
+    }
+    if (n_out > (uint64_t)BG_NTT_MAX_LOCAL) {
+        return 0;
+    }
+    if (batch > BG_AUTO_BAND_MAX_BATCH) {
+        return 0;
+    }
+    if ((uint64_t)min_n * (uint64_t)max_n < BG_AUTO_BAND_MIN_ITEM) {
+        return 0;
+    }
+    uint64_t prod = 0ull;
+    if (mul_u64_ovf((uint64_t)batch * (uint64_t)n_a, (uint64_t)n_b, &prod)) {
+        return 0;
+    }
+    return prod < BG_AUTO_MAX_CPU_PROD;
+}
+
 static bm_bigint_mode resolve_mode(bm_gpu_bigint *eng, int any_priv,
                                    uint64_t work, uint64_t min_gpu_work)
 {
@@ -5958,8 +6047,14 @@ bm_status bm_gpu_bigint_mul_u32(bm_gpu_bigint *ctx, bm_bigint_buf a,
             return BM_ERR_ARG;
         }
         const int is_sq = (ba == bb_buf && a.off == b.off && n_a == n_b);
-        const uint64_t work = (uint64_t)batch * n_out;
-        const bm_bigint_mode eff = resolve_mode(ctx, any_priv, work, 65536ull);
+        // The cut used to be batch*(n_a+n_b), so a 4096x2 product was charged as
+        // if it were symmetric and paid 2.5 ms of GPU NTT.
+        bm_bigint_mode eff = ctx->mode;
+        if (eff == BM_BIGINT_AUTO) {
+            eff = (!any_priv && mul_auto_prefers_cpu(n_a, n_b, batch))
+                      ? BM_BIGINT_CPU
+                      : BM_BIGINT_GPU;
+        }
         if (eff == BM_BIGINT_CPU) {
             const uint32_t *pa =
                 (const uint32_t *)((const uint8_t *)ba.contents + a.off);
