@@ -2301,6 +2301,344 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_thermo_free(c_gpu);
 }
 
+// ---------------------------------------------------------------------------
+// HW Test 7: AUTO routes each pillar on measured work, not on batch alone
+// ---------------------------------------------------------------------------
+//
+// Every AUTO cut in gpu_thermo.m weighs the work a call hands the CPU arm, so a
+// small-work call must reach the multi-threaded CPU arm and a large-work call
+// must reach the GPU arm. Assert on bm_thermo_info, not on wall time: gpu_ns is
+// 0.0 exactly when no command buffer ran, and gpu_items / cpu_items name the arm
+// that did the work. Each call's output is then memcmp'd against the same call
+// made through the explicitly selected engine.
+
+static void check_auto_route(const char *label, const bm_thermo_info *inf,
+                             uint32_t B, int want_gpu)
+{
+    if (want_gpu) {
+        if (!(inf->gpu_ns > 0.0) || inf->gpu_items == 0u) {
+            fprintf(stderr, "%s: AUTO did not reach the GPU arm "
+                            "(gpu_ns=%g gpu_items=%u)\n",
+                    label, inf->gpu_ns, inf->gpu_items);
+            g_failures++;
+        }
+    } else {
+        if (inf->gpu_ns != 0.0 || inf->gpu_items != 0u || inf->cpu_items != B) {
+            fprintf(stderr, "%s: AUTO did not stay on the CPU arm "
+                            "(gpu_ns=%g gpu_items=%u cpu_items=%u want %u)\n",
+                    label, inf->gpu_ns, inf->gpu_items, inf->cpu_items, B);
+            g_failures++;
+        }
+    }
+}
+
+static void check_auto_output(const char *label, const void *a, const void *b,
+                              size_t bytes)
+{
+    if (memcmp(a, b, bytes) == 0) return;
+    const float *fa = (const float *)a, *fb = (const float *)b;
+    const size_t n = bytes / sizeof(float);
+    double worst = 0.0;
+    size_t at = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        double d = fabs((double)fa[i] - (double)fb[i]);
+        if (d > worst) { worst = d; at = i; }
+    }
+    fprintf(stderr, "%s: AUTO output differs from its selected engine "
+                    "(worst %g at %zu of %zu)\n", label, worst, at, n);
+    g_failures++;
+}
+
+static void test_hw_auto_routes(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_thermo *c_auto = NULL, *c_cpu = NULL, *c_gpu = NULL;
+    char msg[256] = "";
+    const bm_thermo_mode modes[3] = {BM_THERMO_AUTO, BM_THERMO_CPU, BM_THERMO_GPU};
+    bm_gpu_thermo **ctxs[3] = {&c_auto, &c_cpu, &c_gpu};
+    for (int m = 0; m < 3; m++) {
+        if (bm_gpu_thermo_create((__bridge void *)dev, (__bridge void *)q, modes[m],
+                                 ctxs[m], msg, sizeof msg) != BM_OK) {
+            fprintf(stderr, "auto routes: create mode %d failed: %s\n", m, msg);
+            g_failures++;
+            return;
+        }
+    }
+
+    const uint32_t K = 9u, R = 10u, E = 3u;
+    id<MTLBuffer> n7_b = alloc_sh(dev, K * 15u * 4u), mw_b = alloc_sh(dev, K * 4u);
+    id<MTLBuffer> nf_b = alloc_sh(dev, R * K * 4u), nr_b = alloc_sh(dev, R * K * 4u);
+    id<MTLBuffer> ar_b = alloc_sh(dev, R * 3u * 4u), rt_b = alloc_sh(dev, R * 4u);
+    id<MTLBuffer> tb_b = alloc_sh(dev, R * K * 4u), al_b = alloc_sh(dev, R * 3u * 4u);
+    id<MTLBuffer> tr_b = alloc_sh(dev, R * 4u * 4u), em_b = alloc_sh(dev, E * K * 4u);
+    fill_h2o2_mech(n7_b.contents, mw_b.contents, em_b.contents, nf_b.contents,
+                   nr_b.contents, ar_b.contents, rt_b.contents, tb_b.contents,
+                   al_b.contents, tr_b.contents);
+
+    // 1. Gibbs equilibrium: E=3, K=9. Work is batch * (E+2) * iterations.
+    {
+        const uint32_t Bs[2] = {32u, 8192u};
+        const int want_gpu[2] = {0, 1};
+        const char *lbl[2] = {"gibbs small", "gibbs large"};
+        for (int r = 0; r < 2; r++) {
+            const uint32_t B = Bs[r];
+            id<MTLBuffer> tg_b = alloc_sh(dev, B * 4u), pg_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> be_b = alloc_sh(dev, B * E * 4u);
+            id<MTLBuffer> no_b = alloc_sh(dev, B * K * 4u), to_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> go_b = alloc_sh(dev, B * 4u), po_b = alloc_sh(dev, B * E * 4u);
+            id<MTLBuffer> io_b = alloc_sh(dev, B * 4u);
+            float *tgp = tg_b.contents, *pgp = pg_b.contents, *bep = be_b.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                tgp[b] = 1900.0f + 15.0f * (float)(b % 64u);
+                pgp[b] = 101325.0f * (1.0f + 0.25f * (float)(b % 4u));
+                for (uint32_t e = 0u; e < E; e++)
+                    bep[(size_t)b * E + e] = (e == 0u ? 3.5f : 2.0f) + 0.02f * (float)(b % 32u);
+            }
+            bm_thermo_gibbs_params gp = {.batch = B, .n_species = K, .n_elems = E,
+                                         .mode = BM_THERMO_GIBBS_TP, .max_iters = 80u,
+                                         .tol = 1e-5f, .p_ref = 101325.0f};
+            bm_thermo_info ia = {0}, ic = {0}, ig = {0};
+            CHECK(bm_gpu_thermo_gibbs_eq_f32(
+                      c_auto, mk_buf(n7_b, 0), mk_buf(em_b, 0), mk_buf(tg_b, 0),
+                      mk_buf(pg_b, 0), mk_buf(be_b, 0), null_buf(), mk_buf(no_b, 0),
+                      mk_buf(to_b, 0), mk_buf(go_b, 0), mk_buf(po_b, 0),
+                      mk_buf(io_b, 0), &gp, &ia) == BM_OK);
+            check_auto_route(lbl[r], &ia, B, want_gpu[r]);
+            id<MTLBuffer> no_c = alloc_sh(dev, B * K * 4u);
+            id<MTLBuffer> to_c = alloc_sh(dev, B * 4u), go_c = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> no_g = alloc_sh(dev, B * K * 4u);
+            id<MTLBuffer> to_g = alloc_sh(dev, B * 4u), go_g = alloc_sh(dev, B * 4u);
+            bm_gpu_thermo *ref = want_gpu[r] ? c_gpu : c_cpu;
+            CHECK(bm_gpu_thermo_gibbs_eq_f32(
+                      ref, mk_buf(n7_b, 0), mk_buf(em_b, 0), mk_buf(tg_b, 0),
+                      mk_buf(pg_b, 0), mk_buf(be_b, 0), null_buf(),
+                      mk_buf(want_gpu[r] ? no_g : no_c, 0),
+                      mk_buf(want_gpu[r] ? to_g : to_c, 0),
+                      mk_buf(want_gpu[r] ? go_g : go_c, 0), mk_buf(po_b, 0),
+                      mk_buf(io_b, 0), &gp, want_gpu[r] ? &ig : &ic) == BM_OK);
+            check_auto_output(lbl[r], no_b.contents,
+                              want_gpu[r] ? no_g.contents : no_c.contents, B * K * 4u);
+            check_auto_output(lbl[r], go_b.contents,
+                              want_gpu[r] ? go_g.contents : go_c.contents, B * 4u);
+        }
+    }
+
+    // 2. VLE flash: C=6. Work is batch * iterations.
+    {
+        const uint32_t Bs[2] = {64u, 4096u};
+        const int want_gpu[2] = {0, 1};
+        const char *lbl[2] = {"vle small", "vle large"};
+        const uint32_t C = 6u;
+        id<MTLBuffer> tc_b = alloc_sh(dev, C * 4u), pc_b = alloc_sh(dev, C * 4u);
+        id<MTLBuffer> om_b = alloc_sh(dev, C * 4u), kj_b = alloc_sh(dev, C * C * 4u);
+        float tc[6], pc[6], om[6], kj[36];
+        fill_vle_fixture6(tc, pc, om, kj);
+        memcpy(tc_b.contents, tc, sizeof tc);
+        memcpy(pc_b.contents, pc, sizeof pc);
+        memcpy(om_b.contents, om, sizeof om);
+        memcpy(kj_b.contents, kj, sizeof kj);
+        for (int r = 0; r < 2; r++) {
+            const uint32_t B = Bs[r];
+            id<MTLBuffer> tp_b = alloc_sh(dev, B * 4u), pr_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> zf_b = alloc_sh(dev, B * C * 4u);
+            float *tpp = tp_b.contents, *prp = pr_b.contents, *zfp = zf_b.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                tpp[b] = 240.0f + 60.0f * (float)(b % 16u);
+                prp[b] = 1.5e6f + 1.0e6f * (float)(b % 8u);
+                float zs = 0.0f;
+                for (uint32_t i = 0u; i < C; i++) {
+                    zfp[(size_t)b * C + i] = 0.1f + 0.05f * (float)((b + i) % 7u);
+                    zs += zfp[(size_t)b * C + i];
+                }
+                for (uint32_t i = 0u; i < C; i++) zfp[(size_t)b * C + i] /= zs;
+            }
+            bm_thermo_vle_params vp = {.batch = B, .n_comp = C,
+                                       .eos = BM_THERMO_EOS_PR, .max_iters = 100u,
+                                       .tol = 1e-5f};
+            id<MTLBuffer> be_b = alloc_sh(dev, B * 4u), x_b = alloc_sh(dev, B * C * 4u);
+            id<MTLBuffer> y_b = alloc_sh(dev, B * C * 4u);
+            bm_thermo_info ia = {0}, ir = {0};
+            CHECK(bm_gpu_thermo_vle_flash_f32(
+                      c_auto, mk_buf(tc_b, 0), mk_buf(pc_b, 0), mk_buf(om_b, 0),
+                      mk_buf(kj_b, 0), mk_buf(tp_b, 0), mk_buf(pr_b, 0),
+                      mk_buf(zf_b, 0), mk_buf(be_b, 0), mk_buf(x_b, 0),
+                      mk_buf(y_b, 0), null_buf(), null_buf(), null_buf(),
+                      &vp, &ia) == BM_OK);
+            check_auto_route(lbl[r], &ia, B, want_gpu[r]);
+            id<MTLBuffer> be_r = alloc_sh(dev, B * 4u), x_r = alloc_sh(dev, B * C * 4u);
+            id<MTLBuffer> y_r = alloc_sh(dev, B * C * 4u);
+            CHECK(bm_gpu_thermo_vle_flash_f32(
+                      want_gpu[r] ? c_gpu : c_cpu, mk_buf(tc_b, 0), mk_buf(pc_b, 0),
+                      mk_buf(om_b, 0), mk_buf(kj_b, 0), mk_buf(tp_b, 0),
+                      mk_buf(pr_b, 0), mk_buf(zf_b, 0), mk_buf(be_r, 0),
+                      mk_buf(x_r, 0), mk_buf(y_r, 0), null_buf(), null_buf(),
+                      null_buf(), &vp, &ir) == BM_OK);
+            check_auto_output(lbl[r], x_b.contents, x_r.contents, B * C * 4u);
+            check_auto_output(lbl[r], be_b.contents, be_r.contents, B * 4u);
+        }
+    }
+
+    // 3. Stiff 0D reactor: K=9, n_sub=8. Its cut is the pre-existing
+    //    batch * n_sub >= 512, kept as is because the two arms disagree on
+    //    compositions outside the range the engine documents; this pins that
+    //    the cut did not move with the other four.
+    {
+        const uint32_t Bs[2] = {32u, 512u};
+        const int want_gpu[2] = {0, 1};
+        const char *lbl[2] = {"reactor small", "reactor large"};
+        for (int r = 0; r < 2; r++) {
+            const uint32_t B = Bs[r];
+            id<MTLBuffer> tp_b = alloc_sh(dev, B * 4u), pr_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> ym_b = alloc_sh(dev, B * K * 4u);
+            float *tpp = tp_b.contents, *prp = pr_b.contents, *ymp = ym_b.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                tpp[b] = 1150.0f + 10.0f * (float)(b % 32u);
+                prp[b] = 101325.0f * (1.0f + 0.05f * (float)(b % 6u));
+                float ys = 0.0f;
+                for (uint32_t k = 0u; k < K; k++) {
+                    ymp[(size_t)b * K + k] = 0.05f + 0.01f * (float)((b + k) % 9u);
+                    ys += ymp[(size_t)b * K + k];
+                }
+                for (uint32_t k = 0u; k < K; k++) ymp[(size_t)b * K + k] /= ys;
+            }
+            bm_thermo_reactor_params rp = {.batch = B, .n_species = K, .n_rxns = R,
+                                           .n_sub = 8u,
+                                           .mode = BM_THERMO_REACTOR_CONST_P,
+                                           .dt = 1e-4f, .p_ref = 101325.0f};
+            id<MTLBuffer> to_b = alloc_sh(dev, B * 4u), po_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> yo_b = alloc_sh(dev, B * K * 4u), he_b = alloc_sh(dev, B * 4u);
+            bm_thermo_info ia = {0}, ir = {0};
+            CHECK(bm_gpu_thermo_reactor_f32(
+                      c_auto, mk_buf(n7_b, 0), mk_buf(mw_b, 0), mk_buf(nf_b, 0),
+                      mk_buf(nr_b, 0), mk_buf(ar_b, 0), mk_buf(rt_b, 0),
+                      mk_buf(tb_b, 0), mk_buf(al_b, 0), mk_buf(tr_b, 0),
+                      mk_buf(tp_b, 0), mk_buf(pr_b, 0), mk_buf(ym_b, 0),
+                      mk_buf(to_b, 0), mk_buf(po_b, 0), mk_buf(yo_b, 0),
+                      mk_buf(he_b, 0), &rp, &ia) == BM_OK);
+            check_auto_route(lbl[r], &ia, B, want_gpu[r]);
+            id<MTLBuffer> to_r = alloc_sh(dev, B * 4u), po_r = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> yo_r = alloc_sh(dev, B * K * 4u), he_r = alloc_sh(dev, B * 4u);
+            CHECK(bm_gpu_thermo_reactor_f32(
+                      want_gpu[r] ? c_gpu : c_cpu, mk_buf(n7_b, 0), mk_buf(mw_b, 0),
+                      mk_buf(nf_b, 0), mk_buf(nr_b, 0), mk_buf(ar_b, 0),
+                      mk_buf(rt_b, 0), mk_buf(tb_b, 0), mk_buf(al_b, 0),
+                      mk_buf(tr_b, 0), mk_buf(tp_b, 0), mk_buf(pr_b, 0),
+                      mk_buf(ym_b, 0), mk_buf(to_r, 0), mk_buf(po_r, 0),
+                      mk_buf(yo_r, 0), mk_buf(he_r, 0), &rp, &ir) == BM_OK);
+            check_auto_output(lbl[r], yo_b.contents, yo_r.contents, B * K * 4u);
+            check_auto_output(lbl[r], to_b.contents, to_r.contents, B * 4u);
+        }
+    }
+
+    // 4. Transport: work is batch * K * K. K=9 stays on the CPU, K=20 at
+    //    batch 1024 (work 409600) goes to the GPU.
+    {
+        const uint32_t BK[2] = {64u, 1024u};
+        const uint32_t KB[2] = {9u, 20u};
+        const int want_gpu[2] = {0, 1};
+        const char *lbl[2] = {"transport small", "transport large"};
+        for (int r = 0; r < 2; r++) {
+            const uint32_t B = BK[r], Kt = KB[r];
+            id<MTLBuffer> mw_t = alloc_sh(dev, Kt * 4u), sg_t = alloc_sh(dev, Kt * 4u);
+            id<MTLBuffer> ep_t = alloc_sh(dev, Kt * 4u), cp_t = alloc_sh(dev, Kt * 4u);
+            float *mwp = mw_t.contents, *sgp = sg_t.contents;
+            float *epp = ep_t.contents, *cpp = cp_t.contents;
+            for (uint32_t k = 0u; k < Kt; k++) {
+                mwp[k] = 0.002f + 0.001f * (float)(k % 9u);
+                sgp[k] = 2.8f + 0.1f * (float)(k % 5u);
+                epp[k] = 60.0f + 20.0f * (float)(k % 7u);
+                cpp[k] = 3.5f + 0.05f * (float)(k % 4u);
+            }
+            id<MTLBuffer> tp_t = alloc_sh(dev, B * 4u), pr_t = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> xm_t = alloc_sh(dev, B * Kt * 4u);
+            id<MTLBuffer> gx_t = alloc_sh(dev, B * Kt * 4u);
+            float *tpp = tp_t.contents, *prp = pr_t.contents;
+            float *xmp = xm_t.contents, *gxp = gx_t.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                tpp[b] = 350.0f + 20.0f * (float)(b % 16u);
+                prp[b] = 8e4f + 1e4f * (float)(b % 8u);
+                float xs = 0.0f;
+                for (uint32_t k = 0u; k < Kt; k++) {
+                    xmp[(size_t)b * Kt + k] = 0.05f + 0.01f * (float)((b + k) % 11u);
+                    gxp[(size_t)b * Kt + k] = -0.3f + 0.05f * (float)((b * k) % 13u);
+                    xs += xmp[(size_t)b * Kt + k];
+                }
+                for (uint32_t k = 0u; k < Kt; k++) xmp[(size_t)b * Kt + k] /= xs;
+            }
+            bm_thermo_transport_params tpar = {.batch = B, .n_species = Kt,
+                                              .cond_rule = BM_THERMO_COND_MATHUR};
+            id<MTLBuffer> mu_b = alloc_sh(dev, B * 4u), lm_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> dk_b = alloc_sh(dev, B * Kt * 4u);
+            bm_thermo_info ia = {0}, ir = {0};
+            CHECK(bm_gpu_thermo_transport_f32(
+                      c_auto, mk_buf(mw_t, 0), mk_buf(sg_t, 0), mk_buf(ep_t, 0),
+                      mk_buf(cp_t, 0), mk_buf(tp_t, 0), mk_buf(pr_t, 0),
+                      mk_buf(xm_t, 0), mk_buf(gx_t, 0), mk_buf(mu_b, 0),
+                      mk_buf(lm_b, 0), mk_buf(dk_b, 0), null_buf(), null_buf(),
+                      &tpar, &ia) == BM_OK);
+            check_auto_route(lbl[r], &ia, B, want_gpu[r]);
+            id<MTLBuffer> mu_r = alloc_sh(dev, B * 4u), lm_r = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> dk_r = alloc_sh(dev, B * Kt * 4u);
+            CHECK(bm_gpu_thermo_transport_f32(
+                      want_gpu[r] ? c_gpu : c_cpu, mk_buf(mw_t, 0), mk_buf(sg_t, 0),
+                      mk_buf(ep_t, 0), mk_buf(cp_t, 0), mk_buf(tp_t, 0),
+                      mk_buf(pr_t, 0), mk_buf(xm_t, 0), mk_buf(gx_t, 0),
+                      mk_buf(mu_r, 0), mk_buf(lm_r, 0), mk_buf(dk_r, 0),
+                      null_buf(), null_buf(), &tpar, &ir) == BM_OK);
+            check_auto_output(lbl[r], mu_b.contents, mu_r.contents, B * 4u);
+            check_auto_output(lbl[r], lm_b.contents, lm_r.contents, B * 4u);
+            check_auto_output(lbl[r], dk_b.contents, dk_r.contents, B * Kt * 4u);
+        }
+    }
+
+    // 5. Chemical rates: K=9, R=10. Work is batch * R.
+    {
+        const uint32_t Bs[2] = {64u, 8192u};
+        const int want_gpu[2] = {0, 1};
+        const char *lbl[2] = {"chem small", "chem large"};
+        for (int r = 0; r < 2; r++) {
+            const uint32_t B = Bs[r];
+            id<MTLBuffer> tp_b = alloc_sh(dev, B * 4u), pr_b = alloc_sh(dev, B * 4u);
+            id<MTLBuffer> ym_b = alloc_sh(dev, B * K * 4u);
+            float *tpp = tp_b.contents, *prp = pr_b.contents, *ymp = ym_b.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                tpp[b] = 900.0f + 20.0f * (float)(b % 16u);
+                prp[b] = 5e4f + 1e4f * (float)(b % 5u);
+                float ys = 0.0f;
+                for (uint32_t k = 0u; k < K; k++) {
+                    ymp[(size_t)b * K + k] = 0.05f + 0.01f * (float)((b + k) % 9u);
+                    ys += ymp[(size_t)b * K + k];
+                }
+                for (uint32_t k = 0u; k < K; k++) ymp[(size_t)b * K + k] /= ys;
+            }
+            bm_thermo_chem_params cp2 = {.batch = B, .n_species = K, .n_rxns = R,
+                                         .p_ref = 101325.0f};
+            id<MTLBuffer> wd_b = alloc_sh(dev, B * K * 4u);
+            bm_thermo_info ia = {0}, ir = {0};
+            CHECK(bm_gpu_thermo_chem_rates_f32(
+                      c_auto, mk_buf(n7_b, 0), mk_buf(mw_b, 0), mk_buf(nf_b, 0),
+                      mk_buf(nr_b, 0), mk_buf(ar_b, 0), mk_buf(rt_b, 0),
+                      mk_buf(tb_b, 0), mk_buf(al_b, 0), mk_buf(tr_b, 0),
+                      mk_buf(tp_b, 0), mk_buf(pr_b, 0), mk_buf(ym_b, 0),
+                      mk_buf(wd_b, 0), null_buf(), null_buf(), null_buf(),
+                      null_buf(), null_buf(), &cp2, &ia) == BM_OK);
+            check_auto_route(lbl[r], &ia, B, want_gpu[r]);
+            id<MTLBuffer> wd_r = alloc_sh(dev, B * K * 4u);
+            CHECK(bm_gpu_thermo_chem_rates_f32(
+                      want_gpu[r] ? c_gpu : c_cpu, mk_buf(n7_b, 0), mk_buf(mw_b, 0),
+                      mk_buf(nf_b, 0), mk_buf(nr_b, 0), mk_buf(ar_b, 0),
+                      mk_buf(rt_b, 0), mk_buf(tb_b, 0), mk_buf(al_b, 0),
+                      mk_buf(tr_b, 0), mk_buf(tp_b, 0), mk_buf(pr_b, 0),
+                      mk_buf(ym_b, 0), mk_buf(wd_r, 0), null_buf(), null_buf(),
+                      null_buf(), null_buf(), null_buf(), &cp2, &ir) == BM_OK);
+            check_auto_output(lbl[r], wd_b.contents, wd_r.contents, B * K * 4u);
+        }
+    }
+
+    bm_gpu_thermo_free(c_auto);
+    bm_gpu_thermo_free(c_cpu);
+    bm_gpu_thermo_free(c_gpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2318,6 +2656,7 @@ int main(int argc, char **argv)
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_concurrency(dev, q);
             test_hw_audit_hardening(dev, q);
+            test_hw_auto_routes(dev, q);
         } else {
             test_param_checks();
             test_cpu_vle();
